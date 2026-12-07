@@ -1024,7 +1024,10 @@ mount_path = "/pan115"
 ```
 
 - 管理后台访问：`http://NAS_IP:19798`
+- 首次登录默认账号 `admin`，密码 `admin`；登录后请立刻修改 `[admin].password`
 - WebDAV 访问地址：`http://NAS_IP:19798/dav`
+- 默认挂载点由 `[mount].path` 指定，缺省为 `/CloudNAS`，启动时会自动创建该目录；
+  fnOS 包内默认放在应用数据目录的 `CloudNAS` 下。若当前用户无权限，请改成可写路径。
 - 嵌入 iframe：在配置中开启 `server.iframe_embedding = true`，服务端会发送
   `Content-Security-Policy: frame-ancestors ...`，允许内部面板嵌入；默认关闭以防点击劫持。
 

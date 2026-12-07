@@ -390,6 +390,15 @@ impl AppConfig {
         if self.mount.path.is_empty() {
             self.mount.path = "/CloudNAS".into();
         }
+        // 首次安装时即使配置文件里漏写 [admin] 或把账号密码留空，
+        // 也必须生成一组可登录的默认凭据，否则管理后台永远无法进入。
+        self.admin.username = self.admin.username.trim().to_string();
+        if self.admin.username.is_empty() {
+            self.admin.username = "admin".into();
+        }
+        if self.admin.password.is_empty() {
+            self.admin.password = "admin".into();
+        }
         for storage in &mut self.storages {
             storage.mount_path = Some(normalize_mount_path(&storage.mount_path()));
         }
@@ -622,6 +631,17 @@ mod tests {
         assert_eq!(cfg.mount.dir_mode(), 0o755);
         assert_eq!(cfg.mount.file_mode(), 0o644);
         assert_eq!(cfg.webdav_port(), 19798);
+    }
+
+    #[test]
+    fn fills_first_login_admin_and_mount_defaults() {
+        let mut cfg: AppConfig =
+            toml::from_str("[admin]\nusername = \"  \"\npassword = \"\"\n\n[mount]\npath = \"\"\n")
+                .unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.admin.username, "admin");
+        assert_eq!(cfg.admin.password, "admin");
+        assert_eq!(cfg.mount.path, "/CloudNAS");
     }
 
     #[test]

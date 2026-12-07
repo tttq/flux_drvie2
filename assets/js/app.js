@@ -92,7 +92,8 @@
       h('div', { class: 'login-card__logo', text: 'F' }),
       h('h1', { text: 'FluxDrive' }),
       h('p', { text: '将阿里云盘、115、百度网盘、天翼云盘、WebDAV 与本地目录聚合为一个文件系统。' }),
-      form
+      form,
+      h('div', { class: 'topcoat-hint mt-12', text: '首次登录默认账号 admin，密码 admin；登录后请尽快修改 config.toml 中的 admin.password。' })
     );
     app.appendChild(h('div', { class: 'login-screen' }, card));
     setTimeout(function () { username.focus(); }, 60);

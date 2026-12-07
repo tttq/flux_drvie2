@@ -18,6 +18,7 @@ frame_ancestors = []
 
 [mount]
 # FUSE 挂载点（Linux / macOS；Windows 请使用 WebDAV）
+# 默认 /CloudNAS，启动时会自动创建；无权限时改成当前用户可写目录
 path = "/CloudNAS"
 allow_other = true
 default_uid = 0
@@ -47,8 +48,8 @@ max_depth_infinity_entries = 10000
 [admin]
 enable = true
 port = 19798
+# 首次登录默认账号 admin，密码 admin；登录后请立即修改
 username = "admin"
-# 首次启动后请立即修改
 password = "admin"
 session_ttl_hours = 24
 login_rate_limit = 10

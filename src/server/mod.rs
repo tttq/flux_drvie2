@@ -59,6 +59,19 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     tokio::fs::create_dir_all(cfg.data_dir()).await?;
     tokio::fs::create_dir_all(cfg.temp_dir()).await?;
 
+    // 默认挂载点必须在启动时就存在，否则 FUSE/管理后台展示的路径都是空壳。
+    // 创建失败不阻断 WebDAV 和管理后台，但要在日志中明确提示用户改路径或补权限。
+    let mount_path = std::path::PathBuf::from(&cfg.mount.path);
+    if !mount_path.as_os_str().is_empty() {
+        match tokio::fs::create_dir_all(&mount_path).await {
+            Ok(()) => tracing::info!("挂载点: {}", mount_path.display()),
+            Err(err) => tracing::warn!(
+                "无法创建默认挂载点 {}: {err}；请手动创建，或在 [mount].path 中改为可写目录",
+                mount_path.display()
+            ),
+        }
+    }
+
     let db = Db::open(&cfg.db_path()).await?;
     db.migrate().await?;
     seed_webdav_user(&db, &cfg).await?;

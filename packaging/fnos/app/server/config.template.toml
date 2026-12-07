@@ -20,6 +20,8 @@ enable = true
 path = "/dav"
 
 [mount]
+# 默认挂载点放在应用可写的数据目录下，安装时自动创建
+path = "__DATA_DIR__/CloudNAS"
 # fnOS 包用户通常没有 /dev/fuse 权限，默认不自动挂载
 auto_mount = false
 

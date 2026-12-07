@@ -5,7 +5,7 @@ set -e
 CONFIG="${TRIM_PKGETC}/config.toml"
 TEMPLATE="${TRIM_APPDEST}/server/config.template.toml"
 
-mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}/data"
+mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}/data/CloudNAS"
 if [ ! -f "${CONFIG}" ]; then
     if [ ! -f "${TEMPLATE}" ]; then
         echo "缺少配置模板：${TEMPLATE}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
