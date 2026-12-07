@@ -282,7 +282,6 @@ impl VfsCore {
         options.create(true).write(true).truncate(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(&key_path).await.map_err(|err| {
