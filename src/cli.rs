@@ -178,11 +178,29 @@ fn daemonize(cfg: &AppConfig) -> Result<()> {
         .create(true)
         .append(true)
         .open(&log_path)?;
+    let devnull = std::fs::File::open("/dev/null")?;
     unsafe {
-        if libc::daemon(0, 0) != 0 {
-            return Err(FluxError::Internal("转入后台失败".into()));
+        // 不用 libc::daemon：macOS 的 libc 未导出该符号。
+        let first = libc::fork();
+        if first < 0 {
+            return Err(FluxError::Internal("转入后台失败：fork 失败".into()));
         }
+        if first > 0 {
+            std::process::exit(0);
+        }
+        if libc::setsid() < 0 {
+            return Err(FluxError::Internal("转入后台失败：setsid 失败".into()));
+        }
+        let second = libc::fork();
+        if second < 0 {
+            return Err(FluxError::Internal("转入后台失败：第二次 fork 失败".into()));
+        }
+        if second > 0 {
+            std::process::exit(0);
+        }
+        libc::umask(0);
         let fd = log.as_raw_fd();
+        libc::dup2(devnull.as_raw_fd(), libc::STDIN_FILENO);
         libc::dup2(fd, libc::STDOUT_FILENO);
         libc::dup2(fd, libc::STDERR_FILENO);
     }
