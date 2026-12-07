@@ -69,6 +69,12 @@ pub async fn login(State(state): State<ServerState>, Json(input): Json<LoginInpu
         crate::utils::hash::random_token()
     );
     let ttl_seconds = state.cfg.admin.session_ttl_hours.max(1) * 3600;
+    // 先持久化会话，再返回登录成功；这样服务升级/重启后浏览器仍保持登录。
+    if let Err(err) =
+        crate::server::persist_session(&state.db, &token, &input.username, ttl_seconds).await
+    {
+        return ApiError(err).into_response();
+    }
     let session = Session {
         username: input.username.clone(),
         expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
@@ -91,6 +97,9 @@ pub async fn logout(
         .lock()
         .expect("sessions poisoned")
         .remove(&auth.token);
+    if let Err(err) = crate::server::remove_session(&state.db, &auth.token).await {
+        tracing::warn!("删除持久化会话失败: {err}");
+    }
     audit(&state, &auth.username, "logout", "退出登录").await;
     let mut response =
         axum::Json(json!({ "code": 0, "message": "ok", "data": {} })).into_response();

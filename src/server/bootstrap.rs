@@ -340,6 +340,10 @@ fn write_config(
     {
         let mount_table = table_mut(&mut doc, "mount");
         mount_table.insert("path".to_string(), toml::Value::String(mount.to_string()));
+        // 新配置默认自动挂载；已有配置保留用户显式写入的值。
+        mount_table
+            .entry("auto_mount".to_string())
+            .or_insert(toml::Value::Boolean(true));
     }
 
     let body = toml::to_string_pretty(&doc)

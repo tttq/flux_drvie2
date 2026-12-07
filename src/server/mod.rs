@@ -21,7 +21,7 @@ use argon2::{Argon2, PasswordHasher};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -44,12 +44,99 @@ pub struct ServerState {
     pub webdav_enabled: Arc<AtomicBool>,
     /// 当前 FUSE 挂载点（仅 Unix 平台会写入）。
     pub fuse_mount: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// 持有后台 FUSE 会话，避免挂载被提前卸载。
+    pub fuse_guard: Arc<Mutex<Option<crate::protocols::fuse::MountGuard>>>,
+    /// 最近一次 FUSE 挂载失败原因，供管理后台展示。
+    pub fuse_error: Arc<Mutex<Option<String>>>,
+    /// 防止并发触发多次挂载。
+    pub fuse_starting: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) dav: DavState,
 }
 
 impl ServerState {
     pub fn dav_base(&self) -> String {
         webdav_server::base_path(&self.vfs)
+    }
+}
+
+/// 从数据库恢复登录会话。进程重启、升级或崩溃恢复后，浏览器不需要重新登录。
+async fn load_sessions(db: &Db) -> Result<HashMap<String, Session>> {
+    let now = crate::utils::db::now_ms();
+    sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+        .bind(now)
+        .execute(db.pool())
+        .await?;
+    let rows = sqlx::query("SELECT token, username, expires_at FROM sessions")
+        .fetch_all(db.pool())
+        .await?;
+    let mut sessions = HashMap::new();
+    for row in rows {
+        use sqlx::Row;
+        let expires_ms: i64 = row.get("expires_at");
+        let remaining = expires_ms.saturating_sub(now);
+        if remaining <= 0 {
+            continue;
+        }
+        sessions.insert(
+            row.get("token"),
+            Session {
+                username: row.get("username"),
+                expires_at: Instant::now() + Duration::from_millis(remaining as u64),
+            },
+        );
+    }
+    Ok(sessions)
+}
+
+/// 登录成功后把会话写入数据库，供重启后恢复。
+pub(crate) async fn persist_session(
+    db: &Db,
+    token: &str,
+    username: &str,
+    ttl_seconds: u64,
+) -> Result<()> {
+    let now = crate::utils::db::now_ms();
+    let expires_at = now.saturating_add((ttl_seconds as i64).saturating_mul(1000));
+    sqlx::query(
+        "INSERT INTO sessions (token, username, expires_at, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET
+             username = excluded.username,
+             expires_at = excluded.expires_at",
+    )
+    .bind(token)
+    .bind(username)
+    .bind(expires_at)
+    .bind(now)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+/// 退出登录时同步删除持久化会话。
+pub(crate) async fn remove_session(db: &Db, token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE token = ?")
+        .bind(token)
+        .execute(db.pool())
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_sessions, persist_session, remove_session, Db};
+
+    #[tokio::test]
+    async fn sessions_survive_process_reload() {
+        let db = Db::open_memory().await.unwrap();
+        persist_session(&db, "token-1", "admin", 3600)
+            .await
+            .unwrap();
+        let loaded = load_sessions(&db).await.unwrap();
+        assert_eq!(loaded.get("token-1").unwrap().username, "admin");
+
+        remove_session(&db, "token-1").await.unwrap();
+        assert!(load_sessions(&db).await.unwrap().is_empty());
     }
 }
 
@@ -91,18 +178,22 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
 
     let webdav_enabled = Arc::new(AtomicBool::new(cfg.webdav.enable));
     let dav = webdav_server::state(vfs.clone(), webdav_enabled.clone());
+    let sessions = load_sessions(&db).await?;
     let state = ServerState {
         cfg: cfg.clone(),
         db,
         vfs,
         storages,
         tasks,
-        sessions: Arc::new(Mutex::new(HashMap::new())),
+        sessions: Arc::new(Mutex::new(sessions)),
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
         oauth_pending: Arc::new(Mutex::new(HashMap::new())),
         started_at: Instant::now(),
         webdav_enabled,
         fuse_mount: Arc::new(Mutex::new(None)),
+        fuse_guard: Arc::new(Mutex::new(None)),
+        fuse_error: Arc::new(Mutex::new(None)),
+        fuse_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         dav,
     };
 
@@ -111,7 +202,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     if let Err(err) = handlers::setting::apply_runtime(&state, &runtime_settings).await {
         tracing::warn!("恢复运行时设置失败，将继续使用配置文件默认值: {err}");
     }
-    if handlers::setting::mount_configured_from(&runtime_settings) {
+    if handlers::setting::mount_configured_from(&runtime_settings, &cfg) {
         let path = handlers::setting::mount_path_from(&runtime_settings, &state);
         match tokio::fs::create_dir_all(&path).await {
             Ok(()) => tracing::info!("默认挂载点: {path}"),
@@ -124,25 +215,43 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     }
 
     if cfg.mount.auto_mount {
-        let configured = handlers::setting::mount_configured_from(&runtime_settings);
+        let configured = handlers::setting::mount_configured_from(&runtime_settings, &cfg);
         let mount_path = handlers::setting::mount_path_from(&runtime_settings, &state);
         if !configured {
             tracing::warn!("默认挂载点尚未配置，已跳过 FUSE 自动挂载；请登录管理后台完成配置");
         } else if fuse_supported() {
-            let vfs = state.vfs.clone();
-            let path = std::path::PathBuf::from(&mount_path);
-            if let Err(err) = tokio::fs::create_dir_all(&path).await {
-                tracing::warn!("无法创建 FUSE 挂载点 {}: {err}", path.display());
-            }
-            let options = FuseOptions::from(&cfg.mount);
-            let active = state.fuse_mount.clone();
-            *active.lock().expect("fuse mount poisoned") = Some(path.clone());
-            tokio::spawn(async move {
-                if let Err(err) = mount_fuse(vfs, path, options).await {
-                    tracing::error!("FUSE 挂载失败: {err}");
-                    *active.lock().expect("fuse mount poisoned") = None;
+            if let Some(reason) = crate::protocols::fuse::unavailable_reason() {
+                tracing::warn!("当前环境无法进行 FUSE 自动挂载: {reason}");
+                if let Ok(mut slot) = state.fuse_error.lock() {
+                    *slot = Some(reason);
                 }
-            });
+            } else {
+                let vfs = state.vfs.clone();
+                let path = std::path::PathBuf::from(&mount_path);
+                if let Err(err) = tokio::fs::create_dir_all(&path).await {
+                    tracing::warn!("无法创建 FUSE 挂载点 {}: {err}", path.display());
+                }
+                let options = FuseOptions::from(&cfg.mount);
+                let active = state.fuse_mount.clone();
+                let guard_slot = state.fuse_guard.clone();
+                let error_slot = state.fuse_error.clone();
+                tokio::spawn(async move {
+                    match mount_fuse(vfs, path.clone(), options).await {
+                        Ok(guard) => {
+                            *active.lock().expect("fuse mount poisoned") = Some(path.clone());
+                            *guard_slot.lock().expect("fuse guard poisoned") = Some(guard);
+                            *error_slot.lock().expect("fuse error poisoned") = None;
+                            tracing::info!("FUSE 自动挂载成功: {}", path.display());
+                        }
+                        Err(err) => {
+                            tracing::error!("FUSE 自动挂载失败: {err}");
+                            *active.lock().expect("fuse mount poisoned") = None;
+                            *error_slot.lock().expect("fuse error poisoned") =
+                                Some(err.to_string());
+                        }
+                    }
+                });
+            }
         } else {
             tracing::warn!(
                 "当前平台不支持 FUSE，已跳过自动挂载 {}（可使用 WebDAV）",

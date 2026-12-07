@@ -1,6 +1,8 @@
 //! 挂载管理：云盘挂载点与 FUSE 状态。
 
-use crate::protocols::fuse::{mount as mount_fuse, supported as fuse_supported, FuseOptions};
+use crate::protocols::fuse::{
+    mount as mount_fuse, supported as fuse_supported, unavailable_reason, FuseOptions,
+};
 use crate::server::middleware::{ok, ApiResult, AuthUser};
 use crate::server::ServerState;
 use crate::utils::error::FluxError;
@@ -9,6 +11,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct FuseInput {
@@ -22,7 +25,7 @@ pub struct FuseInput {
 pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     let stored = crate::server::handlers::setting::load_stored(&state).await;
     let mount_path = crate::server::handlers::setting::mount_path_from(&stored, &state);
-    let configured = crate::server::handlers::setting::mount_configured_from(&stored);
+    let configured = crate::server::handlers::setting::mount_configured_from(&stored, &state.cfg);
     let storages = state.storages.list();
     let mount_points: Vec<Value> = storages
         .into_iter()
@@ -46,12 +49,21 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
         .expect("fuse mount poisoned")
         .as_ref()
         .map(|path| path.to_string_lossy().to_string());
+    let unavailable = unavailable_reason();
+    let last_error = state
+        .fuse_error
+        .lock()
+        .expect("fuse error poisoned")
+        .clone();
     ok(json!({
         "fuse_supported": fuse_supported(),
+        "fuse_available": fuse_supported() && unavailable.is_none(),
+        "fuse_reason": unavailable,
         "mount_point": mount_path,
         "configured": configured,
         "mounted": active_mount.is_some(),
         "active_mount": active_mount,
+        "last_error": last_error,
         "auto_mount": state.cfg.mount.auto_mount,
         "read_only": state.cfg.mount.read_only,
         "allow_other": state.cfg.mount.allow_other,
@@ -69,8 +81,11 @@ pub async fn start_fuse(
             FluxError::Unsupported("当前平台不支持 FUSE（Windows 请使用 WebDAV）".into()).into(),
         );
     }
+    if let Some(reason) = unavailable_reason() {
+        return Err(FluxError::Unsupported(reason).into());
+    }
     let stored = crate::server::handlers::setting::load_stored(&state).await;
-    let configured = crate::server::handlers::setting::mount_configured_from(&stored);
+    let configured = crate::server::handlers::setting::mount_configured_from(&stored, &state.cfg);
     let default_path = crate::server::handlers::setting::mount_path_from(&stored, &state);
     if !configured {
         return Err(FluxError::Invalid(
@@ -78,7 +93,7 @@ pub async fn start_fuse(
         )
         .into());
     }
-    let path = input.path.unwrap_or(default_path);
+    let path = input.path.clone().unwrap_or(default_path);
     let path = path.trim().to_string();
     if path.is_empty() {
         return Err(FluxError::Invalid("挂载点不能为空".into()).into());
@@ -86,6 +101,16 @@ pub async fn start_fuse(
     if !PathBuf::from(&path).is_absolute() {
         return Err(FluxError::Invalid("FUSE 挂载点必须是绝对路径".into()).into());
     }
+    if state.fuse_starting.swap(true, Ordering::SeqCst) {
+        return Err(FluxError::Conflict("正在挂载中，请稍候".into()).into());
+    }
+    // 后面的每个返回路径都必须复位 starting 标记。
+    let result = start_fuse_inner(&state, input, path).await;
+    state.fuse_starting.store(false, Ordering::SeqCst);
+    result
+}
+
+async fn start_fuse_inner(state: &ServerState, input: FuseInput, path: String) -> ApiResult<Value> {
     tokio::fs::create_dir_all(&path)
         .await
         .map_err(|err| FluxError::Config(format!("无法创建挂载点 {path}: {err}")))?;
@@ -112,22 +137,41 @@ pub async fn start_fuse(
     if let Some(gid) = input.gid {
         options.default_gid = gid;
     }
-    let vfs = state.vfs.clone();
     let mount_point = PathBuf::from(&path);
-    *state.fuse_mount.lock().expect("fuse mount poisoned") = Some(mount_point.clone());
-    let active = state.fuse_mount.clone();
-    tokio::spawn(async move {
-        if let Err(err) = mount_fuse(vfs, mount_point, options).await {
-            tracing::error!("手动挂载失败: {err}");
+    match mount_fuse(state.vfs.clone(), mount_point.clone(), options).await {
+        Ok(guard) => {
+            *state.fuse_mount.lock().expect("fuse mount poisoned") = Some(mount_point);
+            *state.fuse_guard.lock().expect("fuse guard poisoned") = Some(guard);
+            *state.fuse_error.lock().expect("fuse error poisoned") = None;
+            ok(json!({ "ok": true, "path": path, "message": "挂载成功" }))
         }
-        *active.lock().expect("fuse mount poisoned") = None;
-    });
-    ok(json!({ "ok": true, "path": path, "message": "挂载请求已提交" }))
+        Err(err) => {
+            let message = err.to_string();
+            tracing::error!("手动挂载失败: {message}");
+            *state.fuse_error.lock().expect("fuse error poisoned") = Some(message.clone());
+            Err(err.into())
+        }
+    }
 }
 
 pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     #[cfg(all(unix, feature = "fuse"))]
     {
+        if state.fuse_starting.swap(true, Ordering::SeqCst) {
+            return Err(FluxError::Conflict("正在挂载中，请稍候".into()).into());
+        }
+        let guard = state.fuse_guard.lock().expect("fuse guard poisoned").take();
+        if let Some(guard) = guard {
+            let joined = tokio::task::spawn_blocking(move || guard.unmount()).await;
+            if let Err(err) = joined {
+                state.fuse_starting.store(false, Ordering::SeqCst);
+                return Err(FluxError::Internal(format!("卸载任务异常: {err}")).into());
+            }
+            *state.fuse_mount.lock().expect("fuse mount poisoned") = None;
+            state.fuse_starting.store(false, Ordering::SeqCst);
+            return ok(json!({ "ok": true }));
+        }
+        // 兼容旧版本/外部建立的挂载：没有会话句柄时退回 fusermount。
         let stored = crate::server::handlers::setting::load_stored(&state).await;
         let fallback = crate::server::handlers::setting::mount_path_from(&stored, &state);
         let path = state
@@ -156,9 +200,11 @@ pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> Api
             ))
         })
         .await;
+        state.fuse_starting.store(false, Ordering::SeqCst);
         match result {
             Ok(Ok(())) => {
                 *state.fuse_mount.lock().expect("fuse mount poisoned") = None;
+                *state.fuse_error.lock().expect("fuse error poisoned") = None;
                 ok(json!({ "ok": true }))
             }
             Ok(Err(err)) => Err(err.into()),

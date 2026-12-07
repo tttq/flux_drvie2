@@ -39,7 +39,7 @@ iframe_embedding = true
 
 [mount]
 path = "${TRIM_PKGVAR}/data/CloudNAS"
-auto_mount = false
+auto_mount = true
 EOF
     chmod 600 "${CONFIG}" 2>/dev/null || true
     log_msg "已生成默认配置 ${CONFIG}，等待初始化向导写入账号与存储路径"

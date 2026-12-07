@@ -252,6 +252,7 @@
     let savedConfig = Object.assign({}, initialConfig);
     let authTokens = {};
     let changed = false;
+    let authSaveInFlight = false;
 
     const nameInput = h('input', { class: 'topcoat-text-input', value: record ? record.name : '', placeholder: '例如：我的阿里云盘' });
     const providerSelect = h('select', { class: 'topcoat-select' });
@@ -374,15 +375,15 @@
       if (!name) {
         ui.toast('请填写云盘名称', 'warning');
         nameInput.focus();
-        return false;
+        return { ok: false, error: '请填写云盘名称' };
       }
       if (!currentProvider) {
         ui.toast('请选择云盘类型', 'warning');
-        return false;
+        return { ok: false, error: '请选择云盘类型' };
       }
       if (!record && needsAuthorization(currentProvider) && !hasAuthorizationToken()) {
         ui.toast('请先点击“授权登录”完成网盘授权', 'warning');
-        return false;
+        return { ok: false, error: '尚未取得网盘授权凭证' };
       }
       const info = providerInfo(currentProvider);
       const config = collectConfig();
@@ -390,8 +391,9 @@
         return field.required && !record && (config[field.name] === undefined || config[field.name] === '');
       });
       if (missing.length) {
-        ui.toast('请填写：' + missing.map(function (field) { return field.label; }).join('、'), 'warning');
-        return false;
+        const message = '请填写：' + missing.map(function (field) { return field.label; }).join('、');
+        ui.toast(message, 'warning');
+        return { ok: false, error: message };
       }
       const payload = {
         name: name,
@@ -403,6 +405,8 @@
         enabled: enabledInput.checked,
         config: config
       };
+      if (authSaveInFlight) return { ok: false, error: '正在保存，请稍候' };
+      authSaveInFlight = true;
       try {
         if (record) {
           await api.put('/api/storages/' + encodeURIComponent(record.id), payload);
@@ -413,10 +417,13 @@
         }
         changed = true;
         if (!autoSave) dialog.close();
-        return true;
+        return { ok: true };
       } catch (err) {
-        ui.toast(err.message, 'error');
-        return false;
+        const message = err && err.message ? err.message : '保存失败';
+        ui.toast(message, 'error');
+        return { ok: false, error: message };
+      } finally {
+        authSaveInFlight = false;
       }
     }
 
@@ -466,7 +473,8 @@
     }
 
     function setAuthTokens(patch) {
-      (patch ? Object.keys(patch) : []).forEach(function (key) {
+      if (typeof patch === 'string') patch = { access_token: patch };
+      (patch && typeof patch === 'object' ? Object.keys(patch) : []).forEach(function (key) {
         if (patch[key] !== undefined && patch[key] !== null) authTokens[key] = patch[key];
       });
     }
@@ -560,8 +568,8 @@
               status.querySelector('div').innerHTML = '<strong>115 授权成功</strong><div class="mt-8">凭证已自动写回，可继续保存云盘。</div>';
               ui.toast('115 网盘授权成功', 'success');
               if (record || nameInput.value.trim()) {
-                const saved = await saveStorage(true);
-                if (saved) changed = true;
+                const result = await saveStorage(true);
+                if (result.ok) changed = true;
               }
               return;
             }
@@ -750,12 +758,12 @@
               changed = true;
               window.setTimeout(function () { dialog.close(); }, 700);
             } else if (nameInput.value.trim()) {
-              const saved = await saveStorage(true);
-              if (saved) {
+              const result = await saveStorage(true);
+              if (result.ok) {
                 changed = true;
                 window.setTimeout(function () { dialog.close(); }, 500);
               } else {
-                status.textContent = '授权成功，但保存失败，请检查表单后点击“保存”。';
+                status.textContent = '授权成功，但保存失败：' + (result.error || '请检查表单后点击“保存”');
                 status.style.color = '#ee1111';
               }
             } else {
@@ -933,9 +941,9 @@
             stop();
             ui.toast('115 授权成功', 'success');
             if (nameInput.value.trim()) {
-              const saved = await saveStorage(true);
-              if (saved) changed = true;
-              status.textContent = saved ? '授权成功，凭证已自动保存' : '授权成功，但保存失败，请检查表单后点击“保存”';
+              const result = await saveStorage(true);
+              if (result.ok) changed = true;
+              status.textContent = result.ok ? '授权成功，凭证已自动保存' : ('授权成功，但保存失败：' + (result.error || '请检查表单后点击“保存”'));
             } else {
               status.textContent = '授权成功，请填写云盘名称后点击“保存”';
             }

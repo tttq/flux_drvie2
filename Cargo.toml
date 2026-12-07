@@ -79,5 +79,6 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 strip = true
-panic = "abort"
+# 单个请求/任务 panic 不应杀死整个服务：保留 unwind，避免一次异常导致所有登录会话丢失。
+panic = "unwind"
 

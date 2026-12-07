@@ -36,7 +36,77 @@ pub fn supported() -> bool {
     cfg!(all(unix, feature = "fuse"))
 }
 
-pub async fn mount(vfs: VfsCore, mount_point: PathBuf, options: FuseOptions) -> Result<()> {
+/// 运行期 FUSE 可用性检查。`supported()` 只代表编译时启用了特性，
+/// 不代表系统真的有 `/dev/fuse` 或 fusermount。返回 `None` 表示可用。
+pub fn unavailable_reason() -> Option<String> {
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
+    {
+        let dev = std::path::Path::new("/dev/fuse");
+        if !dev.exists() {
+            return Some("系统没有 /dev/fuse，当前环境无法进行 FUSE 挂载".into());
+        }
+        match std::fs::OpenOptions::new().read(true).write(true).open(dev) {
+            Ok(_) => {}
+            Err(err) => {
+                return Some(format!(
+                    "无法打开 /dev/fuse（{err}）。请确认容器/虚拟机已映射 FUSE 设备并授予权限"
+                ))
+            }
+        }
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root && !has_fusermount() {
+            return Some(
+                "未找到 fusermount3/fusermount，非 root 进程无法挂载 FUSE；请安装 fuse3 或使用 WebDAV"
+                    .into(),
+            );
+        }
+        None
+    }
+    #[cfg(not(all(target_os = "linux", feature = "fuse")))]
+    {
+        Some("当前构建未启用 FUSE（Windows 请使用 WebDAV；macOS 预编译包未启用 macFUSE）".into())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn has_fusermount() -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        ["fusermount3", "fusermount"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    })
+}
+
+/// 持有后台 FUSE 会话。只要这个值被保存在 `ServerState` 中，挂载就会保持；
+/// 调用 `unmount()` 或丢弃它都会卸载文件系统。
+pub struct MountGuard {
+    #[cfg(all(unix, feature = "fuse"))]
+    inner: Option<fuser::BackgroundSession>,
+}
+
+impl MountGuard {
+    #[cfg(all(unix, feature = "fuse"))]
+    fn new(session: fuser::BackgroundSession) -> Self {
+        Self {
+            inner: Some(session),
+        }
+    }
+
+    #[cfg(all(unix, feature = "fuse"))]
+    pub fn unmount(mut self) {
+        if let Some(session) = self.inner.take() {
+            session.join();
+        }
+    }
+
+    #[cfg(not(all(unix, feature = "fuse")))]
+    pub fn unmount(self) {}
+}
+
+pub async fn mount(vfs: VfsCore, mount_point: PathBuf, options: FuseOptions) -> Result<MountGuard> {
     #[cfg(all(unix, feature = "fuse"))]
     {
         unix::mount(vfs, mount_point, options).await
@@ -527,7 +597,14 @@ mod unix {
         }
     }
 
-    pub async fn mount(vfs: VfsCore, mount_point: PathBuf, options: FuseOptions) -> Result<()> {
+    pub async fn mount(
+        vfs: VfsCore,
+        mount_point: PathBuf,
+        options: FuseOptions,
+    ) -> Result<super::MountGuard> {
+        if let Some(reason) = super::unavailable_reason() {
+            return Err(FluxError::Unsupported(reason));
+        }
         if !mount_point.exists() {
             std::fs::create_dir_all(&mount_point).map_err(|err| {
                 FluxError::Config(format!("无法创建挂载点 {}: {err}", mount_point.display()))
@@ -535,30 +612,59 @@ mod unix {
         }
         let handle = Handle::current();
         let policy = ProcessPolicy::from_config(&vfs.config().security.process_policy);
-        let fs = FuseFs {
-            vfs,
-            handle,
-            options: options.clone(),
-            policy,
-        };
-        let mut mounts = vec![
-            MountOption::FSName("flux_drive2".to_string()),
-            MountOption::DefaultPermissions,
-        ];
-        if options.allow_other {
-            // fuser 的 AutoUnmount 依赖 allow_other/allow_root，单独启用会挂载失败。
-            mounts.push(MountOption::AutoUnmount);
-            mounts.push(MountOption::AllowOther);
-        }
-        if options.read_only {
-            mounts.push(MountOption::RO);
-        }
-        tokio::task::spawn_blocking(move || {
-            fuser::mount2(fs, &mount_point, &mounts)
-                .map_err(|err| FluxError::Io(std::io::Error::other(err.to_string())))
+        // Session::new 挂载成功后由 fuser 的后台线程处理请求；返回时挂载已经真实建立，
+        // 不会出现“接口返回成功但目录仍是空”的假挂载状态。
+        let result = tokio::task::spawn_blocking(move || {
+            let make_fs = || FuseFs {
+                vfs: vfs.clone(),
+                handle: handle.clone(),
+                options: options.clone(),
+                policy: policy.clone(),
+            };
+            let build_mounts = |allow_other: bool| {
+                let mut mounts = vec![
+                    MountOption::FSName("flux_drive2".to_string()),
+                    MountOption::DefaultPermissions,
+                ];
+                if allow_other {
+                    // fuser 的 AutoUnmount 依赖 allow_other/allow_root，单独启用会挂载失败。
+                    mounts.push(MountOption::AutoUnmount);
+                    mounts.push(MountOption::AllowOther);
+                }
+                if options.read_only {
+                    mounts.push(MountOption::RO);
+                }
+                mounts
+            };
+            let first =
+                fuser::Session::new(make_fs(), &mount_point, &build_mounts(options.allow_other))
+                    .and_then(|session| session.spawn());
+            match first {
+                Ok(session) => Ok(super::MountGuard::new(session)),
+                Err(first_err) if options.allow_other => {
+                    // allow_other 需要 /etc/fuse.conf 的 user_allow_other；fnOS 等
+                    // 精简系统经常没有该配置。失败时自动退回单用户挂载，至少保证本机可见。
+                    tracing::warn!(
+                        "FUSE allow_other 挂载失败，将退回单用户挂载 {}: {first_err}",
+                        mount_point.display()
+                    );
+                    fuser::Session::new(make_fs(), &mount_point, &build_mounts(false))
+                        .and_then(|session| session.spawn())
+                        .map(super::MountGuard::new)
+                        .map_err(|second_err| {
+                            FluxError::Io(std::io::Error::other(format!(
+                                "FUSE 挂载失败: {first_err}; 退回单用户挂载仍失败: {second_err}"
+                            )))
+                        })
+                }
+                Err(err) => Err(FluxError::Io(std::io::Error::other(format!(
+                    "FUSE 挂载失败: {err}"
+                )))),
+            }
         })
         .await
-        .map_err(|err| FluxError::Internal(format!("FUSE 挂载线程异常: {err}")))?
+        .map_err(|err| FluxError::Internal(format!("FUSE 挂载线程异常: {err}")))?;
+        result
     }
 
     #[allow(dead_code)]

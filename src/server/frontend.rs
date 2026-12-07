@@ -35,7 +35,8 @@ fn serve(path: &str, data: Vec<u8>) -> Response {
         HeaderValue::from_str(mime.as_ref())
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    let cache = if path == "index.html" {
+    // 前端与后端同版本发布：HTML/JS/CSS 禁止长期缓存，避免升级后浏览器继续运行旧版脚本。
+    let cache = if path.ends_with(".js") || path.ends_with(".css") || path.ends_with(".html") {
         "no-cache"
     } else {
         "public, max-age=3600"

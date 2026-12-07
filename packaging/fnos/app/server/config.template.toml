@@ -25,8 +25,9 @@ path = "/dav"
 [mount]
 # 推荐默认挂载点；首次登录会自动引导确认并写入数据库，未确认前不会自动创建
 path = "__DATA_DIR__/CloudNAS"
-# fnOS 包用户通常没有 /dev/fuse 权限，默认不自动挂载
-auto_mount = false
+# 初始化向导确认挂载点后，服务启动时自动尝试 FUSE 挂载；
+# 若系统缺少 /dev/fuse 或 fusermount，会在挂载页给出明确原因，不影响 WebDAV。
+auto_mount = true
 
 [cache]
 # 目录预加载默认 10 层，可按需在设置页调整到 1-64 层

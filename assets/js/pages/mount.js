@@ -52,13 +52,15 @@
           ]);
           if (disposed) return;
           const supported = !!data.fuse_supported;
+          const available = !!data.fuse_available;
           const mounted = !!data.mounted;
           const configured = !!data.configured;
-          fuseBadge.innerHTML = supported ? ui.badge(mounted ? '已挂载' : '未挂载', mounted ? 'success' : 'warning') : ui.badge('当前平台不支持', 'warning');
+          const fuseReason = data.fuse_reason || data.last_error || '';
+          fuseBadge.innerHTML = !supported ? ui.badge('当前平台不支持', 'warning') : (!available ? ui.badge('运行环境不可用', 'warning') : ui.badge(mounted ? '已挂载' : '未挂载', mounted ? 'success' : 'warning'));
           fusePath.value = configured ? (data.mount_point || '') : '';
           fuseAllowOther.checked = !!data.allow_other;
           fuseReadOnly.checked = !!data.read_only;
-          fuseStart.disabled = !supported || mounted || !configured;
+          fuseStart.disabled = !available || mounted || !configured;
           fuseStop.disabled = !supported || !mounted;
           let noticeHtml = '';
           if (!configured) {
@@ -67,6 +69,8 @@
           }
           if (!supported) {
             noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>当前操作系统不支持 FUSE。</strong>Windows 请通过 WebDAV 挂载（资源管理器 → 映射网络驱动器），Linux/macOS 可使用 FUSE。</div></div>';
+          } else if (!available) {
+            noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>当前运行环境无法进行 FUSE 挂载。</strong>' + ui.escapeHtml(fuseReason || '缺少 /dev/fuse 或 fusermount。') + '<br>可在 fnOS 中确认应用是否获得 FUSE 设备权限；临时可通过下方 WebDAV 地址访问云盘文件。</div></div>';
           }
           notice.innerHTML = noticeHtml;
           const setupButton = root.querySelector('#setupMountButton');
@@ -79,7 +83,8 @@
             '<div class="toggle-row"><div><div class="toggle-row__title">当前状态</div><div class="toggle-row__desc">' + (mounted ? '已挂载到 ' + ui.escapeHtml(data.active_mount) : '未挂载') + '</div></div>' + ui.statusBadge(mounted ? 'mounted' : 'disabled') + '</div>' +
             '<div class="toggle-row"><div><div class="toggle-row__title">默认挂载点</div><div class="toggle-row__desc mono">' + ui.escapeHtml(data.mount_point || '-') + '</div></div>' + (configured ? ui.badge('已配置', 'success') : ui.badge('未配置', 'warning')) + '</div>' +
             '<div class="toggle-row"><div><div class="toggle-row__title">自动挂载</div><div class="toggle-row__desc">' + (data.auto_mount ? '已开启' : '未开启') + '</div></div></div>' +
-            '<div class="toggle-row"><div><div class="toggle-row__title">只读模式</div><div class="toggle-row__desc">' + (data.read_only ? '是' : '否') + '</div></div></div>';
+            '<div class="toggle-row"><div><div class="toggle-row__title">只读模式</div><div class="toggle-row__desc">' + (data.read_only ? '是' : '否') + '</div></div></div>' +
+            (fuseReason ? '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div>' + ui.escapeHtml(fuseReason) + '</div></div>' : '');
           if (webdav) {
             webdavInfo.innerHTML = '' +
               '<div class="toggle-row"><div><div class="toggle-row__title">状态</div><div class="toggle-row__desc">' + (webdav.enabled ? '已启用' : '已停用') + '</div></div>' + ui.statusBadge(webdav.enabled ? 'enabled' : 'disabled') + '</div>' +
@@ -124,7 +129,8 @@
             allow_other: fuseAllowOther.checked,
             read_only: fuseReadOnly.checked
           });
-          ui.toast(result.message || '挂载请求已提交', 'success');
+          ui.toast(result.message || '挂载成功', 'success');
+          fusePath.value = result.path || fusePath.value;
           load();
         } catch (err) {
           ui.toast(err.message, 'error');

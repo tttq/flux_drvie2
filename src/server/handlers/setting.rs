@@ -7,13 +7,14 @@ use crate::utils::error::FluxError;
 use axum::extract::State;
 use axum::Json;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 pub(crate) const SETTINGS_KEY: &str = "runtime.settings";
 
 pub async fn get_settings(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     let stored = load_stored(&state).await;
-    let mount_configured = mount_configured_from(&stored);
+    let mount_configured = mount_configured_from(&stored, &state.cfg);
     let mount_path = if mount_configured {
         mount_path_from(&stored, &state)
     } else {
@@ -157,13 +158,16 @@ pub struct SetupMountInput {
 
 pub async fn setup_status(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     let stored = load_stored(&state).await;
-    let configured = mount_configured_from(&stored);
+    let configured = mount_configured_from(&stored, &state.cfg);
     let suggested = suggested_mount_path(&state);
+    let fuse_reason = crate::protocols::fuse::unavailable_reason();
     ok(json!({
         "mount_configured": configured,
         "mount_path": if configured { mount_path_from(&stored, &state) } else { suggested.clone() },
         "suggested_mount_path": suggested,
         "fuse_supported": crate::protocols::fuse::supported(),
+        "fuse_available": crate::protocols::fuse::supported() && fuse_reason.is_none(),
+        "fuse_reason": fuse_reason,
         "encryption_enabled": state.vfs.security_enabled(),
         "webdav_enabled": state.webdav_enabled.load(Ordering::Relaxed),
     }))
@@ -216,12 +220,23 @@ pub(crate) fn mount_path_from(settings: &Value, state: &ServerState) -> String {
         .to_string()
 }
 
-pub(crate) fn mount_configured_from(settings: &Value) -> bool {
-    settings
+pub(crate) fn mount_configured_from(settings: &Value, cfg: &crate::config::AppConfig) -> bool {
+    if settings
         .get("mount")
         .and_then(|mount| mount.get("configured"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+    {
+        return true;
+    }
+    // 兼容 v0.1.7 及更早版本：初始化向导只写了 config.toml 的挂载点和管理员账号，
+    // 没有写数据库里的 mount.configured。管理员已不是默认值且挂载点是绝对路径时，
+    // 视为已经完成挂载初始化，避免继续弹“配置挂载点”并跳过自动挂载。
+    let admin_ready = !cfg.admin.username.trim().is_empty()
+        && !cfg.admin.password.is_empty()
+        && cfg.admin.password != "admin";
+    let mount_path = cfg.mount.path.trim();
+    admin_ready && !mount_path.is_empty() && Path::new(mount_path).is_absolute()
 }
 
 /// 给首次配置的推荐路径：保证是当前平台的绝对路径。
@@ -403,5 +418,39 @@ fn deep_merge(base: &mut Value, patch: &Value) {
         (base, patch) => {
             *base = patch.clone();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mount_configured_from;
+    use crate::config::AppConfig;
+    use serde_json::json;
+
+    #[test]
+    fn setup_wizard_config_counts_as_mount_configured() {
+        let mut cfg = AppConfig::default();
+        cfg.admin.username = "ops".into();
+        cfg.admin.password = "s3cret-pass".into();
+        cfg.mount.path = std::env::temp_dir()
+            .join("fluxdrive-test-CloudNAS")
+            .to_string_lossy()
+            .to_string();
+
+        assert!(mount_configured_from(&json!({}), &cfg));
+
+        // 默认 admin/admin 未完成初始化，不应直接开始挂载。
+        let mut default_cfg = AppConfig::default();
+        default_cfg.mount.path = cfg.mount.path.clone();
+        assert!(!mount_configured_from(&json!({}), &default_cfg));
+    }
+
+    #[test]
+    fn explicit_runtime_setting_wins() {
+        let cfg = AppConfig::default();
+        assert!(mount_configured_from(
+            &json!({ "mount": { "configured": true } }),
+            &cfg
+        ));
     }
 }
