@@ -1,0 +1,77 @@
+[package]
+name = "flux_drive2"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Multi-cloud virtual filesystem with FUSE, WebDAV and a Topcoat management console"
+license = "MIT"
+readme = "Readme.md"
+default-run = "flux_drive2"
+
+[lib]
+name = "flux_drive2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flux_drive2"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "trace", "set-header"] }
+hyper = { version = "1", features = ["http1", "server"] }
+http = "1"
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "rustls-tls", "charset", "http2", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "time", "json"] }
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rust-embed = { version = "8", features = ["mime-guess"] }
+moka = { version = "0.12", features = ["future"] }
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+hmac = "0.12"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+aes = "0.8"
+ctr = "0.9"
+argon2 = "0.5"
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono"] }
+chrono = { version = "0.4", features = ["serde"] }
+percent-encoding = "2"
+url = "2"
+quick-xml = "0.42"
+mime_guess = "2"
+dirs = "5"
+socket2 = "0.6"
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+fuser = { version = "0.15", default-features = false, features = ["abi-7-31"] }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

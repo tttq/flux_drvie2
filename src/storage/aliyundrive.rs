@@ -1,0 +1,801 @@
+//! 阿里云盘 Open 协议适配。
+//!
+//! 覆盖 OAuth2 Refresh Token 续期、文件列表、范围下载、分片上传、秒传（SHA1）、
+//! 重命名 / 移动 / 复制 / 回收站删除与容量查询。
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::DateTime;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+
+use crate::storage::traits::{
+    FileMeta, ProviderCapabilities, Quota, StorageProvider, StorageResult,
+};
+use crate::utils::error::StorageError;
+use crate::utils::http_client::HttpClient;
+
+const API_BASE: &str = "https://openapi.alipan.com";
+const PAGE_LIMIT: u32 = 200;
+
+#[derive(Debug, Deserialize)]
+struct AliyunOptions {
+    refresh_token: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    #[serde(default)]
+    drive_id: Option<String>,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    api_base: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+}
+
+struct TokenState {
+    access_token: String,
+    refresh_token: String,
+    expires_at: Instant,
+}
+
+pub struct AliyunDriveProvider {
+    id: String,
+    api_base: String,
+    client_id: String,
+    client_secret: String,
+    read_only: bool,
+    root: String,
+    http: HttpClient,
+    token: Mutex<TokenState>,
+    refresh_lock: AsyncMutex<()>,
+    drive_id: OnceCell<String>,
+    drive_id_override: Option<String>,
+    download_cache: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+impl AliyunDriveProvider {
+    pub fn new(
+        id: impl Into<String>,
+        options: &serde_json::Value,
+        http: HttpClient,
+    ) -> StorageResult<Self> {
+        let opts: AliyunOptions = serde_json::from_value(options.clone())
+            .map_err(|err| StorageError::Config(format!("阿里云盘配置无效: {err}")))?;
+        if opts.refresh_token.trim().is_empty() {
+            return Err(StorageError::Config("阿里云盘缺少 refresh_token".into()));
+        }
+        if opts.client_id.trim().is_empty() || opts.client_secret.trim().is_empty() {
+            return Err(StorageError::Config(
+                "阿里云盘需要 client_id 与 client_secret（开放平台应用凭证）".into(),
+            ));
+        }
+        Ok(Self {
+            id: id.into(),
+            api_base: opts
+                .api_base
+                .unwrap_or_else(|| API_BASE.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            client_id: opts.client_id,
+            client_secret: opts.client_secret,
+            read_only: opts.read_only,
+            root: opts.root.unwrap_or_else(|| "root".into()),
+            http,
+            token: Mutex::new(TokenState {
+                access_token: String::new(),
+                refresh_token: opts.refresh_token,
+                expires_at: Instant::now(),
+            }),
+            refresh_lock: AsyncMutex::new(()),
+            drive_id: OnceCell::new(),
+            drive_id_override: opts.drive_id,
+            download_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn access_token(&self) -> StorageResult<String> {
+        {
+            let state = self.token.lock().expect("aliyun token poisoned");
+            if !state.access_token.is_empty() && state.expires_at > Instant::now() {
+                return Ok(state.access_token.clone());
+            }
+        }
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let state = self.token.lock().expect("aliyun token poisoned");
+            if !state.access_token.is_empty() && state.expires_at > Instant::now() {
+                return Ok(state.access_token.clone());
+            }
+        }
+        let refresh_token = {
+            let state = self.token.lock().expect("aliyun token poisoned");
+            state.refresh_token.clone()
+        };
+        let url = format!("{}/oauth/access_token", self.api_base);
+        let body = json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        });
+        let resp = self
+            .http
+            .send(|| self.http.raw().post(&url).json(&body))
+            .await?;
+        let resp = if resp.status().is_success() {
+            resp
+        } else {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(map_api_error(status, &text));
+        };
+        let payload: RefreshResponse = resp.json().await.map_err(StorageError::from)?;
+        let expires = payload.expires_in.unwrap_or(7200).max(120);
+        let mut state = self.token.lock().expect("aliyun token poisoned");
+        state.access_token = payload.access_token;
+        if let Some(new_refresh) = payload.refresh_token {
+            if !new_refresh.is_empty() {
+                state.refresh_token = new_refresh;
+            }
+        }
+        state.expires_at = Instant::now() + Duration::from_secs(expires.saturating_sub(90));
+        Ok(state.access_token.clone())
+    }
+
+    async fn drive_id(&self) -> StorageResult<String> {
+        if let Some(id) = &self.drive_id_override {
+            return Ok(id.clone());
+        }
+        if let Some(id) = self.drive_id.get() {
+            return Ok(id.clone());
+        }
+        let info: DriveInfo = self
+            .call("/adrive/v1.0/user/getDriveInfo", json!({}))
+            .await?;
+        let id = info
+            .resource_drive_id
+            .or(info.default_drive_id)
+            .or(info.backup_drive_id)
+            .ok_or_else(|| StorageError::Auth("阿里云盘未返回可用 drive_id".into()))?;
+        let _ = self.drive_id.set(id.clone());
+        Ok(id)
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> StorageResult<T> {
+        let url = format!("{}{}", self.api_base, path);
+        let mut refreshed = false;
+        loop {
+            let token = self.access_token().await?;
+            let payload = body.clone();
+            let resp = self
+                .http
+                .send(|| {
+                    self.http
+                        .raw()
+                        .post(&url)
+                        .bearer_auth(&token)
+                        .header("x-canary", "client=web,version=1.0")
+                        .json(&payload)
+                })
+                .await?;
+            let status = resp.status().as_u16();
+            if status == 401 && !refreshed {
+                refreshed = true;
+                // 强制过期后重试一次。
+                {
+                    let mut state = self.token.lock().expect("aliyun token poisoned");
+                    state.expires_at = Instant::now();
+                    state.access_token.clear();
+                }
+                continue;
+            }
+            if !resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(map_api_error(status, &text));
+            }
+            let bytes = resp.bytes().await.map_err(StorageError::from)?;
+            return serde_json::from_slice(&bytes).map_err(StorageError::from);
+        }
+    }
+
+    async fn create_upload(
+        &self,
+        parent_id: &str,
+        name: &str,
+        size: u64,
+        pre_hash: Option<&str>,
+    ) -> StorageResult<CreateFileResponse> {
+        let drive_id = self.drive_id().await?;
+        let parts = ((size.saturating_add(crate::storage::manager::UPLOAD_PART_SIZE - 1))
+            / crate::storage::manager::UPLOAD_PART_SIZE)
+            .max(1);
+        let part_list: Vec<Value> = (1..=parts).map(|n| json!({"part_number": n})).collect();
+        let mut body = json!({
+            "drive_id": drive_id,
+            "parent_file_id": parent_id,
+            "name": name,
+            "type": "file",
+            "size": size,
+            "check_name_mode": "refuse",
+            "part_info_list": part_list,
+        });
+        if let Some(hash) = pre_hash {
+            body["pre_hash"] = json!(hash);
+        }
+        self.call("/adrive/v1.0/openFile/create", body).await
+    }
+
+    async fn upload_parts(
+        &self,
+        create: &CreateFileResponse,
+        size: u64,
+        mut data: Box<dyn AsyncRead + Unpin + Send>,
+    ) -> StorageResult<()> {
+        let part_infos = create.part_info_list.clone().unwrap_or_default();
+        if part_infos.is_empty() {
+            return Err(StorageError::Api {
+                status: 0,
+                code: Some("NoUploadUrl".into()),
+                message: "阿里云盘未返回上传地址".into(),
+            });
+        }
+        let part_size = crate::storage::manager::UPLOAD_PART_SIZE;
+        let mut remaining = size;
+        let mut ordered: Vec<_> = part_infos;
+        ordered.sort_by_key(|p| p.part_number);
+        for part in ordered {
+            let want = remaining.min(part_size);
+            if want == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; want as usize];
+            data.read_exact(&mut buf)
+                .await
+                .map_err(|err| StorageError::Other(format!("读取上传分片失败: {err}")))?;
+            let resp = self
+                .http
+                .raw()
+                .put(&part.upload_url)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(buf)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(map_api_error(status, &text));
+            }
+            remaining -= want;
+        }
+        if remaining > 0 {
+            return Err(StorageError::Other(format!(
+                "上传数据不足，剩余 {remaining} 字节"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn complete_upload(&self, create: &CreateFileResponse) -> StorageResult<FileMeta> {
+        let drive_id = self.drive_id().await?;
+        let _: Value = self
+            .call(
+                "/adrive/v1.0/openFile/complete",
+                json!({
+                    "drive_id": drive_id,
+                    "file_id": create.file_id,
+                    "upload_id": create.upload_id,
+                }),
+            )
+            .await?;
+        self.get_meta(&create.file_id).await
+    }
+
+    async fn download_url(&self, file_id: &str) -> StorageResult<String> {
+        {
+            let cache = self
+                .download_cache
+                .lock()
+                .expect("aliyun url cache poisoned");
+            if let Some((url, expires)) = cache.get(file_id) {
+                if *expires > Instant::now() {
+                    return Ok(url.clone());
+                }
+            }
+        }
+        let drive_id = self.drive_id().await?;
+        let resp: DownloadUrlResponse = self
+            .call(
+                "/adrive/v1.0/openFile/getDownloadUrl",
+                json!({"drive_id": drive_id, "file_id": file_id, "expire_sec": 14400}),
+            )
+            .await?;
+        let mut cache = self
+            .download_cache
+            .lock()
+            .expect("aliyun url cache poisoned");
+        cache.insert(
+            file_id.to_string(),
+            (
+                resp.url.clone(),
+                Instant::now() + Duration::from_secs(3_600),
+            ),
+        );
+        Ok(resp.url)
+    }
+
+    fn to_meta(item: &Item) -> FileMeta {
+        let is_dir = item.kind.as_deref() == Some("folder");
+        let mut meta = if is_dir {
+            FileMeta::directory(
+                item.file_id.clone(),
+                item.name.clone(),
+                item.parent_file_id.clone().unwrap_or_default(),
+            )
+        } else {
+            FileMeta::file(
+                item.file_id.clone(),
+                item.name.clone(),
+                item.parent_file_id.clone().unwrap_or_default(),
+                item.size.unwrap_or(0),
+            )
+        };
+        if let Some(created) = item.created_at.as_deref().and_then(parse_iso) {
+            meta.created_at = created;
+        }
+        if let Some(updated) = item.updated_at.as_deref().and_then(parse_iso) {
+            meta.modified_at = updated;
+        }
+        meta.content_hash = item.content_hash.clone();
+        meta
+    }
+}
+
+#[async_trait]
+impl StorageProvider for AliyunDriveProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn provider_type(&self) -> &'static str {
+        "aliyundrive_open"
+    }
+
+    fn root_id(&self) -> String {
+        self.root.clone()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            read: true,
+            write: !self.read_only,
+            range_read: true,
+            rapid_upload: !self.read_only,
+            server_side_copy: !self.read_only,
+            can_move: !self.read_only,
+            quota: true,
+            sha1: true,
+            md5: false,
+        }
+    }
+
+    async fn refresh_auth(&self) -> StorageResult<()> {
+        {
+            let mut state = self.token.lock().expect("aliyun token poisoned");
+            state.expires_at = Instant::now();
+            state.access_token.clear();
+        }
+        self.access_token().await?;
+        let _ = self.drive_id().await?;
+        Ok(())
+    }
+
+    async fn list_dir(&self, dir_id: &str) -> StorageResult<Vec<FileMeta>> {
+        let drive_id = self.drive_id().await?;
+        let mut items = Vec::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let mut body = json!({
+                "drive_id": drive_id,
+                "parent_file_id": dir_id,
+                "limit": PAGE_LIMIT,
+                "order_by": "name",
+                "order_direction": "ASC",
+                "fields": "*",
+            });
+            if let Some(marker) = &marker {
+                body["marker"] = json!(marker);
+            }
+            let resp: ListResponse = self.call("/adrive/v1.0/openFile/list", body).await?;
+            for item in &resp.items {
+                items.push(Self::to_meta(item));
+            }
+            match resp.next_marker {
+                Some(next) if !next.is_empty() => marker = Some(next),
+                _ => break,
+            }
+            if items.len() > 500_000 {
+                break;
+            }
+        }
+        items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        });
+        Ok(items)
+    }
+
+    async fn get_meta(&self, file_id: &str) -> StorageResult<FileMeta> {
+        let drive_id = self.drive_id().await?;
+        let item: Item = self
+            .call(
+                "/adrive/v1.0/openFile/get",
+                json!({"drive_id": drive_id, "file_id": file_id}),
+            )
+            .await?;
+        Ok(Self::to_meta(&item))
+    }
+
+    async fn read_range(&self, file_id: &str, offset: u64, length: u64) -> StorageResult<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let url = self.download_url(file_id).await?;
+        let end = offset.saturating_add(length).saturating_sub(1);
+        let resp = self
+            .http
+            .send(|| {
+                self.http
+                    .raw()
+                    .get(&url)
+                    .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+            })
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(Bytes::new());
+        }
+        let resp = HttpClient::ensure_success(resp).await?;
+        let data = resp.bytes().await.map_err(StorageError::from)?;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            return Ok(data);
+        }
+        let start = offset as usize;
+        if start >= data.len() {
+            return Ok(Bytes::new());
+        }
+        let end = (start + length as usize).min(data.len());
+        Ok(data.slice(start..end))
+    }
+
+    async fn create_dir(&self, parent_id: &str, name: &str) -> StorageResult<FileMeta> {
+        if self.read_only {
+            return Err(StorageError::PermissionDenied("该阿里云盘为只读".into()));
+        }
+        let drive_id = self.drive_id().await?;
+        let item: Item = self
+            .call(
+                "/adrive/v1.0/openFile/create",
+                json!({
+                    "drive_id": drive_id,
+                    "parent_file_id": parent_id,
+                    "name": name,
+                    "type": "folder",
+                    "check_name_mode": "refuse",
+                }),
+            )
+            .await?;
+        let mut meta = Self::to_meta(&item);
+        meta.is_dir = true;
+        Ok(meta)
+    }
+
+    async fn upload_file(
+        &self,
+        parent_id: &str,
+        name: &str,
+        size: u64,
+        data: Box<dyn AsyncRead + Unpin + Send>,
+    ) -> StorageResult<FileMeta> {
+        if self.read_only {
+            return Err(StorageError::PermissionDenied("该阿里云盘为只读".into()));
+        }
+        let create = self.create_upload(parent_id, name, size, None).await?;
+        self.upload_parts(&create, size, data).await?;
+        self.complete_upload(&create).await
+    }
+
+    async fn delete(&self, file_id: &str) -> StorageResult<()> {
+        if self.read_only {
+            return Err(StorageError::PermissionDenied("该阿里云盘为只读".into()));
+        }
+        let drive_id = self.drive_id().await?;
+        let _: Value = self
+            .call(
+                "/adrive/v1.0/openFile/recyclebin/trash",
+                json!({"drive_id": drive_id, "file_id": file_id}),
+            )
+            .await?;
+        self.download_cache
+            .lock()
+            .expect("aliyun url cache poisoned")
+            .remove(file_id);
+        Ok(())
+    }
+
+    async fn move_file(
+        &self,
+        file_id: &str,
+        target_parent_id: &str,
+        new_name: Option<&str>,
+    ) -> StorageResult<FileMeta> {
+        if self.read_only {
+            return Err(StorageError::PermissionDenied("该阿里云盘为只读".into()));
+        }
+        let drive_id = self.drive_id().await?;
+        let mut body = json!({
+            "drive_id": drive_id,
+            "file_id": file_id,
+            "to_parent_file_id": target_parent_id,
+        });
+        if let Some(name) = new_name {
+            body["new_name"] = json!(name);
+        }
+        let _: Value = self.call("/adrive/v1.0/openFile/move", body).await?;
+        self.get_meta(file_id).await
+    }
+
+    async fn copy_file(
+        &self,
+        file_id: &str,
+        target_parent_id: &str,
+        new_name: Option<&str>,
+    ) -> StorageResult<FileMeta> {
+        if self.read_only {
+            return Err(StorageError::PermissionDenied("该阿里云盘为只读".into()));
+        }
+        let drive_id = self.drive_id().await?;
+        let mut body = json!({
+            "drive_id": drive_id,
+            "file_id": file_id,
+            "to_parent_file_id": target_parent_id,
+            "check_name_mode": "refuse",
+        });
+        if let Some(name) = new_name {
+            body["new_name"] = json!(name);
+        }
+        let result: CopyResponse = self.call("/adrive/v1.0/openFile/copy", body).await?;
+        let new_id = result.file_id.unwrap_or_else(|| file_id.to_string());
+        self.get_meta(&new_id).await
+    }
+
+    async fn check_rapid_upload(
+        &self,
+        parent_id: &str,
+        name: &str,
+        content_hash: &str,
+        size: u64,
+    ) -> StorageResult<Option<String>> {
+        if self.read_only {
+            return Ok(None);
+        }
+        match self
+            .create_upload(parent_id, name, size, Some(content_hash))
+            .await
+        {
+            Ok(create) => {
+                if create.rapid_upload {
+                    Ok(Some(create.file_id))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(StorageError::AlreadyExists(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn quota(&self) -> StorageResult<Quota> {
+        let info: DriveInfo = self
+            .call("/adrive/v1.0/user/getDriveInfo", json!({}))
+            .await?;
+        match info.quota {
+            Some(q) => Ok(Quota {
+                total: q.total_size,
+                used: q.used_size,
+            }),
+            None => Err(StorageError::Unsupported("阿里云盘未返回容量信息".into())),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn StorageProvider> {
+        let state = self.token.lock().expect("aliyun token poisoned");
+        Box::new(Self {
+            id: self.id.clone(),
+            api_base: self.api_base.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            read_only: self.read_only,
+            root: self.root.clone(),
+            http: self.http.clone(),
+            token: Mutex::new(TokenState {
+                access_token: state.access_token.clone(),
+                refresh_token: state.refresh_token.clone(),
+                expires_at: state.expires_at,
+            }),
+            refresh_lock: AsyncMutex::new(()),
+            drive_id: {
+                let cell = OnceCell::new();
+                if let Some(id) = self.drive_id.get() {
+                    let _ = cell.set(id.clone());
+                }
+                cell
+            },
+            drive_id_override: self.drive_id_override.clone(),
+            download_cache: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DriveInfo {
+    #[serde(default)]
+    default_drive_id: Option<String>,
+    #[serde(default)]
+    resource_drive_id: Option<String>,
+    #[serde(default)]
+    backup_drive_id: Option<String>,
+    #[serde(default)]
+    quota: Option<QuotaInfo>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QuotaInfo {
+    #[serde(default)]
+    total_size: u64,
+    #[serde(default)]
+    used_size: u64,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+struct Item {
+    #[serde(default)]
+    file_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    content_hash: Option<String>,
+    #[serde(default)]
+    parent_file_id: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListResponse {
+    #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default)]
+    next_marker: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateFileResponse {
+    #[serde(default)]
+    file_id: String,
+    #[serde(default)]
+    upload_id: String,
+    #[serde(default)]
+    rapid_upload: bool,
+    #[serde(default)]
+    part_info_list: Option<Vec<PartInfo>>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+struct PartInfo {
+    #[serde(default)]
+    part_number: u32,
+    #[serde(default)]
+    upload_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadUrlResponse {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CopyResponse {
+    #[serde(default)]
+    file_id: Option<String>,
+}
+
+fn parse_iso(value: &str) -> Option<SystemTime> {
+    DateTime::parse_from_rfc3339(value).ok().map(|dt| {
+        let ts = dt.timestamp();
+        if ts >= 0 {
+            UNIX_EPOCH + Duration::from_secs(ts as u64)
+        } else {
+            UNIX_EPOCH
+        }
+    })
+}
+
+/// 前端目录展示用能力预览。
+pub fn caps_preview() -> ProviderCapabilities {
+    ProviderCapabilities {
+        read: true,
+        write: true,
+        range_read: true,
+        rapid_upload: true,
+        server_side_copy: true,
+        can_move: true,
+        quota: true,
+        sha1: true,
+        md5: false,
+    }
+}
+
+fn map_api_error(status: u16, body: &str) -> StorageError {
+    let trimmed: String = body.chars().take(800).collect();
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&trimmed)
+        .to_string();
+    if code.contains("AccessToken") || status == 401 {
+        return StorageError::Auth(format!("{code}: {message}"));
+    }
+    if code.contains("NotFound") || status == 404 {
+        return StorageError::NotFound(message);
+    }
+    if code.contains("AlreadyExists") || code.contains("Exist") || status == 409 {
+        return StorageError::AlreadyExists(message);
+    }
+    if code.contains("Throttling") || code.contains("TooManyRequests") || status == 429 {
+        return StorageError::RateLimited {
+            message,
+            retry_after: None,
+        };
+    }
+    StorageError::Api {
+        status,
+        code: (!code.is_empty()).then_some(code),
+        message,
+    }
+}

@@ -1,0 +1,162 @@
+# FluxDrive 配置示例
+# 复制为 config.toml 后修改；所有字段均有默认值，可只保留需要覆盖的项。
+# 环境变量覆盖：FLUX_LISTEN / FLUX_PORT / FLUX_DATA_DIR / FLUX_LOG_LEVEL / FLUX_ADMIN_PASSWORD
+
+[server]
+listen = "0.0.0.0"
+port = 19798
+data_dir = "./data"
+# temp_dir = "./data/temp"
+# public_url = "https://flux.example.com"
+cors_origins = []
+# worker_threads = 4
+
+[mount]
+# FUSE 挂载点（Linux / macOS；Windows 请使用 WebDAV）
+path = "/CloudNAS"
+allow_other = true
+default_uid = 0
+default_gid = 0
+default_dir_mode = "0755"
+default_file_mode = "0644"
+kernel_cache = true
+auto_invalidate_data = true
+max_readahead = 131072
+auto_mount = false
+read_only = false
+attr_ttl_secs = 1
+entry_ttl_secs = 1
+
+[webdav]
+enable = true
+# 留空表示与主服务共用端口
+# port = 19799
+path = "/dav"
+enable_anonymous = false
+anonymous_read_only = true
+# 匿名用户可见的 VFS 根目录
+anonymous_root = "/"
+lock_timeout_secs = 3600
+max_depth_infinity_entries = 10000
+
+[admin]
+enable = true
+port = 19798
+username = "admin"
+# 首次启动后请立即修改
+password = "admin"
+session_ttl_hours = 24
+login_rate_limit = 10
+
+[cache]
+meta_cache_size = 10000
+meta_cache_ttl = 300
+enable_persistent_cache = true
+dir_preload = true
+preload_depth = 2
+quota_ttl_secs = 120
+event_retention = 5000
+
+[performance]
+default_chunk_size = 4194304
+min_chunk_size = 1048576
+max_chunk_size = 16777216
+max_concurrent_per_storage = 8
+max_buffer_memory_mb = 512
+connect_timeout_secs = 15
+request_timeout_secs = 300
+max_retries = 3
+retry_base_delay_ms = 400
+rate_limit_per_sec = 0
+enable_readahead = true
+readahead_chunks = 1
+stream_buffer_kb = 1024
+upload_part_size = 8388608
+
+[logging]
+level = "info"
+format = "text"
+# file = "./data/flux.log"
+ansi = true
+
+[security]
+# encrypt_password = "请替换为高强度口令"
+encrypted_paths = []
+
+[security.process_policy]
+mode = "off"
+processes = []
+
+[tasks]
+max_concurrent = 3
+checkpoint_interval_secs = 2
+keep_finished = 200
+
+# ---------------------------------------------------------------------------
+# 云盘示例（按需启用，把凭证替换为真实值）
+# ---------------------------------------------------------------------------
+
+[[storages]]
+type = "aliyundrive_open"
+name = "阿里云盘"
+mount_path = "/aliyun"
+enabled = true
+client_id = "your_app_key"
+client_secret = "your_app_secret"
+refresh_token = "your_refresh_token"
+# drive_id = ""
+
+[[storages]]
+type = "pan115"
+name = "115"
+mount_path = "/115"
+enabled = true
+client_id = "your_115_app_id"
+access_token = "your_115_access_token"
+refresh_token = "your_115_refresh_token"
+root_id = "0"
+
+# [[storages]]
+# type = "baidupan"
+# name = "百度网盘"
+# mount_path = "/baidu"
+# app_key = "your_app_key"
+# secret_key = "your_secret_key"
+# refresh_token = "your_refresh_token"
+# root = "/"
+
+# [[storages]]
+# type = "tianyi"
+# name = "天翼云盘"
+# mount_path = "/tianyi"
+# cookie = "your_cookie"
+# root_id = "-11"
+
+# [[storages]]
+# type = "webdav"
+# name = "远程 WebDAV"
+# mount_path = "/remote"
+# url = "https://example.com/dav/"
+# username = "user"
+# password = "pass"
+
+# S3 兼容对象存储（AWS S3 / MinIO / Cloudflare R2 / 阿里云 OSS S3 端点）
+# [[storages]]
+# type = "s3"
+# name = "S3 对象存储"
+# mount_path = "/s3"
+# endpoint = "https://s3.example.com"
+# bucket = "my-bucket"
+# region = "us-east-1"
+# access_key = "AKIA..."
+# secret_key = "your_secret_key"
+# # 可选：只挂载 bucket 内某个前缀
+# prefix = "fluxdrive"
+# path_style = true
+# read_only = false
+
+# [[storages]]
+# type = "local"
+# name = "本地磁盘"
+# mount_path = "/local"
+# path = "D:\\data"
