@@ -649,7 +649,19 @@ impl VfsCore {
                 encrypted_names += 1;
             }
             let name = if encrypted {
-                self.display_name(&meta.name, true)
+                // 加密挂载点里可能存在用户此前通过官方 App 上传的明文文件。
+                // 这些文件不应该被隐藏，否则“选择云盘文件夹”看得到、本地挂载点却是空的。
+                // 能解密的名字按加密项处理；解不开的保留原名，按明文项兼容。
+                match self.display_name(&meta.name, true) {
+                    Some(value) => {
+                        decrypted_names += 1;
+                        Some(value)
+                    }
+                    None => {
+                        item_encrypted = false;
+                        Some(meta.name.clone())
+                    }
+                }
             } else if Encryptor::is_encrypted_name(&meta.name) {
                 // 旧版 `security.encrypted_paths` 只标记子路径，父目录本身不加密。
                 // 父目录同步时必须尝试解密，再用明文路径判断该子项是否属于加密路径，
@@ -669,9 +681,6 @@ impl VfsCore {
             };
             let Some(name) = name else {
                 continue;
-            };
-            if encrypted && Encryptor::is_encrypted_name(&meta.name) {
-                decrypted_names += 1;
             };
             if name.is_empty() {
                 continue;
@@ -1269,7 +1278,9 @@ impl VfsCore {
         if src.is_virtual() {
             return Err(FluxError::Forbidden("虚拟目录不支持重命名".into()));
         }
-        if src.encrypted != target_parent.encrypted {
+        if src.encrypted != target_parent.encrypted && !(!src.encrypted && parent == new_parent) {
+            // 加密目录里已有的明文文件允许在本目录内改名，保持明文；
+            // 跨加密/非加密目录移动仍需要重写文件名或内容，直接拒绝。
             return Err(FluxError::Unsupported(
                 "暂不支持在加密目录与普通目录之间移动文件".into(),
             ));

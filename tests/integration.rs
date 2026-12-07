@@ -89,6 +89,96 @@ async fn security_password_is_generated_and_persisted() {
 }
 
 #[tokio::test]
+async fn vfs_encrypted_mount_shows_existing_plaintext_files() {
+    let dir = TempDir::new().unwrap();
+    let (vfs, storages, db, _cfg) = build_vfs(dir.path(), Some("test-password"), Vec::new()).await;
+    let store = dir.path().join("plain-store");
+    std::fs::create_dir_all(store.join("sub")).unwrap();
+    std::fs::write(store.join("existing.txt"), b"existing plaintext").unwrap();
+    std::fs::write(store.join("sub/nested.txt"), b"nested plaintext").unwrap();
+
+    let record = storages
+        .add(
+            &db,
+            "含历史明文文件",
+            "local",
+            "/plain",
+            "/",
+            true,
+            true,
+            json!({ "path": store.to_string_lossy() }),
+            true,
+        )
+        .await
+        .expect("注册加密云盘");
+    assert!(record.encrypt_enabled);
+    vfs.sync_storage(&record).await.expect("同步加密云盘");
+
+    let root = vfs.resolve_path("/plain").await.expect("挂载点");
+    assert!(root.encrypted);
+    let names: Vec<String> = vfs
+        .readdir(root.inode)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|node| node.name)
+        .collect();
+    assert!(names.contains(&"existing.txt".to_string()));
+    assert!(names.contains(&"sub".to_string()));
+
+    // 云端历史明文文件在加密挂载点里仍应可见、可读。
+    let existing = vfs
+        .resolve_path("/plain/existing.txt")
+        .await
+        .expect("历史明文文件应可见");
+    assert!(!existing.encrypted);
+    let data = vfs.read(existing.inode, 0, 64).await.unwrap();
+    assert_eq!(&data[..], b"existing plaintext");
+    // 同一加密目录内重命名历史明文文件，应保持明文名而不是拒绝。
+    vfs.rename(
+        root.inode,
+        "existing.txt",
+        root.inode,
+        "renamed.txt",
+        "test",
+    )
+    .await
+    .expect("加密目录内应能重命名明文文件");
+    let renamed = vfs
+        .resolve_path("/plain/renamed.txt")
+        .await
+        .expect("重命名后的明文文件应可见");
+    assert!(!renamed.encrypted);
+    assert!(
+        store.join("renamed.txt").is_file(),
+        "重命名后云端应仍是明文名"
+    );
+
+    let nested = vfs
+        .resolve_path("/plain/sub/nested.txt")
+        .await
+        .expect("历史明文目录内容应可见");
+    assert!(!nested.encrypted);
+    let data = vfs.read(nested.inode, 0, 64).await.unwrap();
+    assert_eq!(&data[..], b"nested plaintext");
+
+    // 通过加密挂载点新建的文件仍然使用加密名和加密内容。
+    let created = vfs
+        .create(root.inode, "new-from-fuse.txt", 0o644, 0, 0)
+        .await
+        .unwrap();
+    assert!(created.encrypted);
+    vfs.write(created.inode, 0, b"new encrypted payload")
+        .await
+        .unwrap();
+    vfs.flush(created.inode, "test").await.unwrap();
+    for entry in std::fs::read_dir(&store).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(!name.contains("new-from-fuse"), "新文件不应以明文名落盘");
+    }
+}
+
+#[tokio::test]
 async fn storage_mount_settings_are_independent_and_deduplicated() {
     let dir = TempDir::new().unwrap();
     let (vfs, storages, db, _cfg) = build_vfs(dir.path(), Some("test-password"), Vec::new()).await;

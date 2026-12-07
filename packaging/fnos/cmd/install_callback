@@ -15,6 +15,15 @@ if [ ! -f "${CONFIG}" ]; then
     echo "已生成 ${CONFIG}；首次打开应用会进入初始化向导，设置存储路径与管理员账号密码。" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
 fi
 
+# FUSE allow_other 需要 /etc/fuse.conf 的 user_allow_other；安装时以 root 幂等补齐。
+if [ "$(id -u)" = "0" ]; then
+    if [ ! -f /etc/fuse.conf ]; then
+        printf '# Added by FluxDrive for allow_other FUSE mounts\nuser_allow_other\n' > /etc/fuse.conf 2>/dev/null || true
+    elif ! grep -Eq '^[[:space:]]*user_allow_other([[:space:]]|$)' /etc/fuse.conf 2>/dev/null; then
+        printf '\nuser_allow_other\n' >> /etc/fuse.conf 2>/dev/null || true
+    fi
+fi
+
 # 应用以 run-as=package 运行；安装脚本通常由 root 执行，必须把配置和数据
 # 交给应用用户，否则 600 的配置会变成“root 可读、应用不可读”。
 RUN_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-}}"

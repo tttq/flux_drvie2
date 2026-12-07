@@ -352,7 +352,8 @@
     const map = {
       done: ['已完成', 'success'], running: ['运行中', 'info'], pending: ['排队中', 'warning'],
       paused: ['已暂停', 'warning'], failed: ['失败', 'error'], canceled: ['已取消', 'error'],
-      mounted: ['已挂载', 'success'], disabled: ['已停用', ''], enabled: ['已启用', 'success']
+      mounted: ['已挂载', 'success'], disabled: ['已停用', ''], enabled: ['已启用', 'success'],
+      ready: ['待挂载', 'warning']
     };
     const item = map[status] || [status || '未知', ''];
     return badge(item[0], item[1]);

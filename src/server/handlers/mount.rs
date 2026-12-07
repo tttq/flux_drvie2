@@ -26,6 +26,13 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
     let stored = crate::server::handlers::setting::load_stored(&state).await;
     let mount_path = crate::server::handlers::setting::mount_path_from(&stored, &state);
     let configured = crate::server::handlers::setting::mount_configured_from(&stored, &state.cfg);
+    let active_mount = state
+        .fuse_mount
+        .lock()
+        .expect("fuse mount poisoned")
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    let fuse_mounted = active_mount.is_some();
     let storages = state.storages.list();
     let mount_points: Vec<Value> = storages
         .into_iter()
@@ -38,22 +45,22 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
                 "encrypt_enabled": record.encrypt_enabled,
                 "provider": record.provider,
                 "enabled": record.enabled,
-                "status": if record.enabled { "mounted" } else { "disabled" },
+                // 云盘“已启用”不等于 FUSE 已经挂载；未挂载时明确显示“待挂载”。
+                "status": if !record.enabled { "disabled" } else if fuse_mounted { "mounted" } else { "ready" },
                 "last_error": record.last_error,
             })
         })
         .collect();
-    let active_mount = state
-        .fuse_mount
-        .lock()
-        .expect("fuse mount poisoned")
-        .as_ref()
-        .map(|path| path.to_string_lossy().to_string());
     let unavailable = unavailable_reason();
     let last_error = state
         .fuse_error
         .lock()
         .expect("fuse error poisoned")
+        .clone();
+    let warning = state
+        .fuse_warning
+        .lock()
+        .expect("fuse warning poisoned")
         .clone();
     ok(json!({
         "fuse_supported": fuse_supported(),
@@ -64,6 +71,7 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
         "mounted": active_mount.is_some(),
         "active_mount": active_mount,
         "last_error": last_error,
+        "warning": warning,
         "auto_mount": state.cfg.mount.auto_mount,
         "read_only": state.cfg.mount.read_only,
         "allow_other": state.cfg.mount.allow_other,
@@ -138,12 +146,21 @@ async fn start_fuse_inner(state: &ServerState, input: FuseInput, path: String) -
         options.default_gid = gid;
     }
     let mount_point = PathBuf::from(&path);
+    let requested_allow_other = options.allow_other;
     match mount_fuse(state.vfs.clone(), mount_point.clone(), options).await {
         Ok(guard) => {
+            let warning = if requested_allow_other && !guard.allow_other() {
+                let text = "已退回单用户模式挂载：当前系统未启用 /etc/fuse.conf 的 user_allow_other，文件管理器和其它用户可能看不到挂载内容。请添加 user_allow_other 后重新挂载。".to_string();
+                tracing::warn!("{text}");
+                Some(text)
+            } else {
+                None
+            };
             *state.fuse_mount.lock().expect("fuse mount poisoned") = Some(mount_point);
             *state.fuse_guard.lock().expect("fuse guard poisoned") = Some(guard);
             *state.fuse_error.lock().expect("fuse error poisoned") = None;
-            ok(json!({ "ok": true, "path": path, "message": "挂载成功" }))
+            *state.fuse_warning.lock().expect("fuse warning poisoned") = warning.clone();
+            ok(json!({ "ok": true, "path": path, "message": "挂载成功", "warning": warning }))
         }
         Err(err) => {
             let message = err.to_string();
@@ -168,6 +185,7 @@ pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> Api
                 return Err(FluxError::Internal(format!("卸载任务异常: {err}")).into());
             }
             *state.fuse_mount.lock().expect("fuse mount poisoned") = None;
+            *state.fuse_warning.lock().expect("fuse warning poisoned") = None;
             state.fuse_starting.store(false, Ordering::SeqCst);
             return ok(json!({ "ok": true }));
         }
@@ -205,6 +223,7 @@ pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> Api
             Ok(Ok(())) => {
                 *state.fuse_mount.lock().expect("fuse mount poisoned") = None;
                 *state.fuse_error.lock().expect("fuse error poisoned") = None;
+                *state.fuse_warning.lock().expect("fuse warning poisoned") = None;
                 ok(json!({ "ok": true }))
             }
             Ok(Err(err)) => Err(err.into()),

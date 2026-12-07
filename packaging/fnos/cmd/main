@@ -45,6 +45,26 @@ EOF
     log_msg "已生成默认配置 ${CONFIG}，等待初始化向导写入账号与存储路径"
 }
 
+# FUSE 的 allow_other 需要 /etc/fuse.conf 中有 user_allow_other，
+# 否则 fnOS 文件管理器/其它用户看不到挂载内容。安装/启动脚本通常以 root 执行，
+# 这里幂等补齐；没有权限时跳过，由应用在挂载页给出明确提示。
+ensure_fuse_conf() {
+    if [ "$(id -u)" != "0" ]; then
+        return 0
+    fi
+    if [ ! -e /dev/fuse ]; then
+        modprobe fuse >/dev/null 2>&1 || true
+    fi
+    if [ ! -f /etc/fuse.conf ]; then
+        printf '# Added by FluxDrive for allow_other FUSE mounts\nuser_allow_other\n' > /etc/fuse.conf 2>/dev/null || true
+        return 0
+    fi
+    if ! grep -Eq '^[[:space:]]*user_allow_other([[:space:]]|$)' /etc/fuse.conf 2>/dev/null; then
+        printf '\nuser_allow_other\n' >> /etc/fuse.conf 2>/dev/null || true
+        log_msg "已为 FUSE allow_other 启用 /etc/fuse.conf"
+    fi
+}
+
 is_running() {    if [ ! -f "${PID_FILE}" ]; then
         return 1
     fi
@@ -71,6 +91,7 @@ start_process() {
         fail "可执行文件不存在：${BIN}"
     fi
     chmod +x "${BIN}" 2>/dev/null || true
+    ensure_fuse_conf
     log_msg "starting FluxDrive with ${CONFIG}"
     nohup "${BIN}" --config "${CONFIG}" >> "${LOG_FILE}" 2>&1 &
     echo $! > "${PID_FILE}"

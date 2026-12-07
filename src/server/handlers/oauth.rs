@@ -595,7 +595,19 @@ pub async fn result(
             .into());
         }
         if item.polling {
-            return ok(json!({ "status": item.status.clone() }));
+            // 另一个轮询正在请求官方接口：不能只返回 status=ok 而不带 token，
+            // 否则前端会以为授权成功、拿空凭证去保存，出现“授权成功但保存失败”。
+            let patch = item
+                .result
+                .as_ref()
+                .map(|token| credential_patch(&item.provider, token));
+            return ok(json!({
+                "status": item.status.clone(),
+                "polling": true,
+                "token": item.result.clone(),
+                "saved": item.applied,
+                "config_patch": patch,
+            }));
         }
         item.polling = true;
         (

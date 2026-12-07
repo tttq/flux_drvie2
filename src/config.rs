@@ -86,7 +86,7 @@ impl Default for MountConfig {
             kernel_cache: true,
             auto_invalidate_data: true,
             max_readahead: 131_072,
-            auto_mount: false,
+            auto_mount: true,
             read_only: false,
             attr_ttl_secs: 1,
             entry_ttl_secs: 1,

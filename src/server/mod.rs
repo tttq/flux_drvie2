@@ -48,6 +48,8 @@ pub struct ServerState {
     pub fuse_guard: Arc<Mutex<Option<crate::protocols::fuse::MountGuard>>>,
     /// 最近一次 FUSE 挂载失败原因，供管理后台展示。
     pub fuse_error: Arc<Mutex<Option<String>>>,
+    /// FUSE 已挂载但降级为单用户模式等非致命提示。
+    pub fuse_warning: Arc<Mutex<Option<String>>>,
     /// 防止并发触发多次挂载。
     pub fuse_starting: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) dav: DavState,
@@ -96,6 +98,11 @@ pub(crate) async fn persist_session(
     ttl_seconds: u64,
 ) -> Result<()> {
     let now = crate::utils::db::now_ms();
+    // 顺手清理过期会话，避免长期运行时表无限增长。
+    sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+        .bind(now)
+        .execute(db.pool())
+        .await?;
     let expires_at = now.saturating_add((ttl_seconds as i64).saturating_mul(1000));
     sqlx::query(
         "INSERT INTO sessions (token, username, expires_at, created_at)
@@ -120,24 +127,6 @@ pub(crate) async fn remove_session(db: &Db, token: &str) -> Result<()> {
         .execute(db.pool())
         .await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{load_sessions, persist_session, remove_session, Db};
-
-    #[tokio::test]
-    async fn sessions_survive_process_reload() {
-        let db = Db::open_memory().await.unwrap();
-        persist_session(&db, "token-1", "admin", 3600)
-            .await
-            .unwrap();
-        let loaded = load_sessions(&db).await.unwrap();
-        assert_eq!(loaded.get("token-1").unwrap().username, "admin");
-
-        remove_session(&db, "token-1").await.unwrap();
-        assert!(load_sessions(&db).await.unwrap().is_empty());
-    }
 }
 
 pub async fn run(cfg: AppConfig) -> Result<()> {
@@ -193,6 +182,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         fuse_mount: Arc::new(Mutex::new(None)),
         fuse_guard: Arc::new(Mutex::new(None)),
         fuse_error: Arc::new(Mutex::new(None)),
+        fuse_warning: Arc::new(Mutex::new(None)),
         fuse_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         dav,
     };
@@ -225,6 +215,11 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
                 if let Ok(mut slot) = state.fuse_error.lock() {
                     *slot = Some(reason);
                 }
+            } else if state
+                .fuse_starting
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tracing::warn!("另一个 FUSE 挂载流程正在进行，跳过自动挂载");
             } else {
                 let vfs = state.vfs.clone();
                 let path = std::path::PathBuf::from(&mount_path);
@@ -232,15 +227,26 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
                     tracing::warn!("无法创建 FUSE 挂载点 {}: {err}", path.display());
                 }
                 let options = FuseOptions::from(&cfg.mount);
+                let requested_allow_other = options.allow_other;
                 let active = state.fuse_mount.clone();
                 let guard_slot = state.fuse_guard.clone();
                 let error_slot = state.fuse_error.clone();
+                let warning_slot = state.fuse_warning.clone();
+                let starting = state.fuse_starting.clone();
                 tokio::spawn(async move {
                     match mount_fuse(vfs, path.clone(), options).await {
                         Ok(guard) => {
+                            let warning = if requested_allow_other && !guard.allow_other() {
+                                let text = "已退回单用户模式挂载：当前系统未启用 /etc/fuse.conf 的 user_allow_other，文件管理器和其它用户可能看不到挂载内容。请添加 user_allow_other 后重新挂载。".to_string();
+                                tracing::warn!("{text}");
+                                Some(text)
+                            } else {
+                                None
+                            };
                             *active.lock().expect("fuse mount poisoned") = Some(path.clone());
                             *guard_slot.lock().expect("fuse guard poisoned") = Some(guard);
                             *error_slot.lock().expect("fuse error poisoned") = None;
+                            *warning_slot.lock().expect("fuse warning poisoned") = warning;
                             tracing::info!("FUSE 自动挂载成功: {}", path.display());
                         }
                         Err(err) => {
@@ -250,6 +256,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
                                 Some(err.to_string());
                         }
                     }
+                    starting.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
             }
         } else {
@@ -476,4 +483,22 @@ pub async fn check_config(cfg: &AppConfig) -> Result<()> {
     let _ = db.table_count("storages").await?;
     let _ = Ordering::Relaxed;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_sessions, persist_session, remove_session, Db};
+
+    #[tokio::test]
+    async fn sessions_survive_process_reload() {
+        let db = Db::open_memory().await.unwrap();
+        persist_session(&db, "token-1", "admin", 3600)
+            .await
+            .unwrap();
+        let loaded = load_sessions(&db).await.unwrap();
+        assert_eq!(loaded.get("token-1").unwrap().username, "admin");
+
+        remove_session(&db, "token-1").await.unwrap();
+        assert!(load_sessions(&db).await.unwrap().is_empty());
+    }
 }

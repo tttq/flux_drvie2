@@ -56,7 +56,8 @@
           const mounted = !!data.mounted;
           const configured = !!data.configured;
           const fuseReason = data.fuse_reason || data.last_error || '';
-          fuseBadge.innerHTML = !supported ? ui.badge('当前平台不支持', 'warning') : (!available ? ui.badge('运行环境不可用', 'warning') : ui.badge(mounted ? '已挂载' : '未挂载', mounted ? 'success' : 'warning'));
+          const fuseWarning = data.warning || '';
+          fuseBadge.innerHTML = !supported ? ui.badge('当前平台不支持', 'warning') : (!available ? ui.badge('运行环境不可用', 'warning') : ui.badge(mounted ? (fuseWarning ? '已挂载（仅服务用户）' : '已挂载') : '未挂载', mounted ? (fuseWarning ? 'warning' : 'success') : 'warning'));
           fusePath.value = configured ? (data.mount_point || '') : '';
           fuseAllowOther.checked = !!data.allow_other;
           fuseReadOnly.checked = !!data.read_only;
@@ -71,6 +72,8 @@
             noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>当前操作系统不支持 FUSE。</strong>Windows 请通过 WebDAV 挂载（资源管理器 → 映射网络驱动器），Linux/macOS 可使用 FUSE。</div></div>';
           } else if (!available) {
             noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>当前运行环境无法进行 FUSE 挂载。</strong>' + ui.escapeHtml(fuseReason || '缺少 /dev/fuse 或 fusermount。') + '<br>可在 fnOS 中确认应用是否获得 FUSE 设备权限；临时可通过下方 WebDAV 地址访问云盘文件。</div></div>';
+          } else if (fuseWarning) {
+            noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>已挂载，但其它用户可能看不到。</strong>' + ui.escapeHtml(fuseWarning) + '</div></div>';
           }
           notice.innerHTML = noticeHtml;
           const setupButton = root.querySelector('#setupMountButton');

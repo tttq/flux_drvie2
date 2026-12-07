@@ -1,6 +1,6 @@
 [package]
 name = "flux_drive2"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.82"
 description = "Multi-cloud virtual filesystem with FUSE, WebDAV and a Topcoat management console"
@@ -81,4 +81,3 @@ codegen-units = 4
 strip = true
 # 单个请求/任务 panic 不应杀死整个服务：保留 unwind，避免一次异常导致所有登录会话丢失。
 panic = "unwind"
-

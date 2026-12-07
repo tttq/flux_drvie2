@@ -544,8 +544,10 @@
           }
         }
         if (authChannel) authChannel.onmessage = function (event) { onExternalAuthEvent(event.data); };
+        let ticking = false;
         async function tick() {
-          if (stopped) return;
+          if (stopped || ticking) return;
+          ticking = true;
           if (!authBox.isConnected) { stop(); return; }
           attempts += 1;
           if (popup && popup.closed && attempts > 2) {
@@ -564,12 +566,24 @@
             if (result.status === 'ok') {
               stop();
               setAuthTokens(result.config_patch || result.token || {});
-              status.className = 'notice notice--success mt-8';
-              status.querySelector('div').innerHTML = '<strong>115 授权成功</strong><div class="mt-8">凭证已自动写回，可继续保存云盘。</div>';
               ui.toast('115 网盘授权成功', 'success');
-              if (record || nameInput.value.trim()) {
-                const result = await saveStorage(true);
-                if (result.ok) changed = true;
+              if (record) {
+                changed = true;
+                status.className = 'notice notice--success mt-8';
+                status.querySelector('div').innerHTML = '<strong>115 授权成功</strong><div class="mt-8">凭证已自动写回。</div>';
+              } else if (nameInput.value.trim()) {
+                const saveResult = await saveStorage(true);
+                if (saveResult.ok) {
+                  changed = true;
+                  status.className = 'notice notice--success mt-8';
+                  status.querySelector('div').innerHTML = '<strong>115 授权成功</strong><div class="mt-8">凭证已自动保存。</div>';
+                } else {
+                  status.className = 'notice notice--warning mt-8';
+                  status.querySelector('div').textContent = '授权成功，但保存失败：' + (saveResult.error || '请检查表单后点击“保存”');
+                }
+              } else {
+                status.className = 'notice notice--warning mt-8';
+                status.querySelector('div').textContent = '115 授权成功，请填写云盘名称后点击“保存”。';
               }
               return;
             }
@@ -579,6 +593,8 @@
             }
           } catch (err) {
             status.querySelector('div').textContent = '查询 115 授权结果失败：' + err.message;
+          } finally {
+            ticking = false;
           }
         }
         timer = window.setInterval(tick, Math.max(2, start.poll_interval || 2) * 1000);
@@ -703,6 +719,7 @@
       let stopped = false;
       let attempts = 0;
       let timer = null;
+      let ticking = false;
       let authMessageHandler = null;
       const maxAttempts = Math.max(30, Math.ceil((start.expires_in || 300) / Math.max(2, start.poll_interval || 2)));
       function stop() {
@@ -737,7 +754,8 @@
       authMessageHandler = onAuthMessage;
       window.addEventListener('message', authMessageHandler);
       async function tick() {
-        if (stopped) return;
+        if (stopped || ticking) return;
+        ticking = true;
         attempts += 1;
         if (attempts > maxAttempts) {
           status.textContent = '授权超时，请关闭后重新发起';
@@ -749,6 +767,13 @@
           const result = await api.get('/api/storages/oauth/result?state=' + encodeURIComponent(start.state), { cacheTtl: 0 });
           if (stopped) return;
           if (result.status === 'ok') {
+            // 后端另一个轮询可能只返回 status=ok，尚未带凭证；此时继续轮询，
+            // 不能拿空 token 去保存，否则会出现“授权成功但保存失败”。
+            if (!record && !result.token && !result.config_patch) {
+              status.textContent = '授权成功，正在读取凭证…';
+              status.style.color = '#2b7fff';
+              return;
+            }
             stop();
             setAuthTokens(result.config_patch || result.token || {});
             status.textContent = result.saved ? '授权成功，凭证已自动保存。' : '授权成功，正在保存…';
@@ -758,12 +783,12 @@
               changed = true;
               window.setTimeout(function () { dialog.close(); }, 700);
             } else if (nameInput.value.trim()) {
-              const result = await saveStorage(true);
-              if (result.ok) {
+              const saveResult = await saveStorage(true);
+              if (saveResult.ok) {
                 changed = true;
                 window.setTimeout(function () { dialog.close(); }, 500);
               } else {
-                status.textContent = '授权成功，但保存失败：' + (result.error || '请检查表单后点击“保存”');
+                status.textContent = '授权成功，但保存失败：' + (saveResult.error || '请检查表单后点击“保存”');
                 status.style.color = '#ee1111';
               }
             } else {
@@ -790,6 +815,8 @@
           }
         } catch (err) {
           status.textContent = '查询授权结果失败：' + err.message;
+        } finally {
+          ticking = false;
         }
       }
       const observer = new MutationObserver(function () {
@@ -910,13 +937,15 @@
       let stopped = false;
       let attempts = 0;
       let timer = null;
+      let ticking = false;
       function stop() {
         stopped = true;
         if (timer) window.clearInterval(timer);
         timer = null;
       }
       async function tick() {
-        if (stopped) return;
+        if (stopped || ticking) return;
+        ticking = true;
         attempts += 1;
         if (attempts > 150) {
           status.textContent = '二维码已过期，请关闭后重新发起授权';
@@ -941,9 +970,9 @@
             stop();
             ui.toast('115 授权成功', 'success');
             if (nameInput.value.trim()) {
-              const result = await saveStorage(true);
-              if (result.ok) changed = true;
-              status.textContent = result.ok ? '授权成功，凭证已自动保存' : ('授权成功，但保存失败：' + (result.error || '请检查表单后点击“保存”'));
+              const saveResult = await saveStorage(true);
+              if (saveResult.ok) changed = true;
+              status.textContent = saveResult.ok ? '授权成功，凭证已自动保存' : ('授权成功，但保存失败：' + (saveResult.error || '请检查表单后点击“保存”'));
             } else {
               status.textContent = '授权成功，请填写云盘名称后点击“保存”';
             }
@@ -963,6 +992,8 @@
           status.textContent = result.status === 'scanned' ? '已扫码，请在手机上确认…' : '等待扫码…';
         } catch (err) {
           status.textContent = '状态查询失败：' + err.message;
+        } finally {
+          ticking = false;
         }
       }
       const observer = new MutationObserver(function () {
@@ -1192,4 +1223,3 @@
   };
   window.FluxPages.browser = openBrowser;
 })();
-

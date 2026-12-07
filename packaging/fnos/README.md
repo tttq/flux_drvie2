@@ -28,6 +28,16 @@ flux_drive2 --config "$TRIM_PKGETC/config.toml"
 此时请在 fnOS/Nginx 层为 FluxDrive 增加 HTTPS 反向代理，并把 `ui/config`
 中的 `protocol`/`port` 改为代理入口，或直接使用直连 HTTP 地址访问。
 
+## FUSE 挂载
+
+- fnOS 文件管理器通过其它用户访问挂载目录，FUSE 必须启用 `allow_other`。启动脚本会在以 root 执行时幂等检查 `/etc/fuse.conf`，缺少 `user_allow_other` 时自动追加；升级后重启应用即可生效。
+- 如果安装/启动脚本不是以 root 执行，无法修改 `/etc/fuse.conf`，应用会退回单用户挂载；管理后台“挂载管理”页会显示“已挂载（仅服务用户）”警告，此时仅 FluxDrive 运行用户能看到内容。可手动执行：
+  ```bash
+  echo user_allow_other | sudo tee -a /etc/fuse.conf
+  ```
+  然后重新挂载。
+- 运行环境仍需要 `/dev/fuse` 和 `fusermount3`/`fusermount`；缺少时挂载页会显示具体原因，不影响 WebDAV。
+
 ## 本地打包
 
 ```bash

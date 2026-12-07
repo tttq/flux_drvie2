@@ -45,20 +45,25 @@ pub fn unavailable_reason() -> Option<String> {
         if !dev.exists() {
             return Some("系统没有 /dev/fuse，当前环境无法进行 FUSE 挂载".into());
         }
-        match std::fs::OpenOptions::new().read(true).write(true).open(dev) {
-            Ok(_) => {}
-            Err(err) => {
-                return Some(format!(
-                    "无法打开 /dev/fuse（{err}）。请确认容器/虚拟机已映射 FUSE 设备并授予权限"
-                ))
-            }
-        }
         let is_root = unsafe { libc::geteuid() } == 0;
-        if !is_root && !has_fusermount() {
+        let has_helper = has_fusermount();
+        if !is_root && !has_helper {
             return Some(
                 "未找到 fusermount3/fusermount，非 root 进程无法挂载 FUSE；请安装 fuse3 或使用 WebDAV"
                     .into(),
             );
+        }
+        // 非 root 且有 setuid fusermount 时，/dev/fuse 由 helper 打开，
+        // 应用自身没有读写权限也能正常挂载，不能在这里误判为不可用。
+        if is_root || !has_helper {
+            match std::fs::OpenOptions::new().read(true).write(true).open(dev) {
+                Ok(_) => {}
+                Err(err) => {
+                    return Some(format!(
+                        "无法打开 /dev/fuse（{err}）。请确认容器/虚拟机已映射 FUSE 设备并授予权限"
+                    ))
+                }
+            }
         }
         None
     }
@@ -85,13 +90,16 @@ fn has_fusermount() -> bool {
 pub struct MountGuard {
     #[cfg(all(unix, feature = "fuse"))]
     inner: Option<fuser::BackgroundSession>,
+    /// 实际是否以 allow_other 挂载；allow_other 失败时会退回单用户模式。
+    allow_other: bool,
 }
 
 impl MountGuard {
     #[cfg(all(unix, feature = "fuse"))]
-    fn new(session: fuser::BackgroundSession) -> Self {
+    fn new(session: fuser::BackgroundSession, allow_other: bool) -> Self {
         Self {
             inner: Some(session),
+            allow_other,
         }
     }
 
@@ -104,6 +112,11 @@ impl MountGuard {
 
     #[cfg(not(all(unix, feature = "fuse")))]
     pub fn unmount(self) {}
+
+    /// 挂载是否对其他用户可见（allow_other 生效）。
+    pub fn allow_other(&self) -> bool {
+        self.allow_other
+    }
 }
 
 pub async fn mount(vfs: VfsCore, mount_point: PathBuf, options: FuseOptions) -> Result<MountGuard> {
@@ -640,7 +653,7 @@ mod unix {
                 fuser::Session::new(make_fs(), &mount_point, &build_mounts(options.allow_other))
                     .and_then(|session| session.spawn());
             match first {
-                Ok(session) => Ok(super::MountGuard::new(session)),
+                Ok(session) => Ok(super::MountGuard::new(session, options.allow_other)),
                 Err(first_err) if options.allow_other => {
                     // allow_other 需要 /etc/fuse.conf 的 user_allow_other；fnOS 等
                     // 精简系统经常没有该配置。失败时自动退回单用户挂载，至少保证本机可见。
@@ -650,7 +663,7 @@ mod unix {
                     );
                     fuser::Session::new(make_fs(), &mount_point, &build_mounts(false))
                         .and_then(|session| session.spawn())
-                        .map(super::MountGuard::new)
+                        .map(|session| super::MountGuard::new(session, false))
                         .map_err(|second_err| {
                             FluxError::Io(std::io::Error::other(format!(
                                 "FUSE 挂载失败: {first_err}; 退回单用户挂载仍失败: {second_err}"
