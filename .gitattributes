@@ -1,6 +1,7 @@
 # Keep shell scripts and fnOS package metadata LF-only so FPKs built on any host
 # have runnable cmd/* scripts (CRLF causes "/bin/bash^M: bad interpreter").
 * text=auto
+.gitattributes text eol=lf
 *.sh text eol=lf
 packaging/fnos/cmd/* text eol=lf
 packaging/fnos/manifest text eol=lf

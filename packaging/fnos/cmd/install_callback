@@ -12,9 +12,18 @@ if [ ! -f "${CONFIG}" ]; then
         exit 1
     fi
     sed "s|__DATA_DIR__|${TRIM_PKGVAR}/data|g" "${TEMPLATE}" > "${CONFIG}"
-    chmod 600 "${CONFIG}"
     echo "已生成 ${CONFIG}，默认账号 admin/admin，请尽快修改密码。" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
 fi
+
+# 应用以 run-as=package 运行；安装脚本通常由 root 执行，必须把配置和数据
+# 交给应用用户，否则 600 的配置会变成“root 可读、应用不可读”。
+RUN_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-}}"
+RUN_GROUP="${TRIM_GROUPNAME:-${RUN_USER}}"
+if [ -n "${RUN_USER}" ]; then
+    chown -R "${RUN_USER}:${RUN_GROUP}" "${TRIM_PKGVAR}" 2>/dev/null || true
+    chown "${RUN_USER}:${RUN_GROUP}" "${CONFIG}" 2>/dev/null || true
+fi
+chmod 600 "${CONFIG}"
 
 if [ -f "${TRIM_APPDEST}/server/flux_drive2" ]; then
     chmod +x "${TRIM_APPDEST}/server/flux_drive2"

@@ -13,14 +13,20 @@
 ## 首次使用
 
 安装脚本会从 `app/server/config.template.toml` 生成配置，默认账号为
-`admin` / `admin`。请通过 SSH 或文件管理修改 `$TRIM_PKGETC/config.toml`
-中的 `admin.password`，然后在应用中心重启 FluxDrive。
+`admin` / `admin`，并把配置/数据目录的属主交给 `run-as=package` 的应用用户。
+请通过 SSH 或文件管理修改 `$TRIM_PKGETC/config.toml` 中的 `admin.password`，
+然后在应用中心重启 FluxDrive。
 
 启动命令必须显式指定配置：
 
 ```bash
 flux_drive2 --config "$TRIM_PKGETC/config.toml"
 ```
+
+桌面入口声明为 `iframe`，配置模板默认开启 `iframe_embedding = true`。
+如果通过 HTTPS 域名访问 fnOS，浏览器会阻止 HTTPS 页面嵌入 `http://NAS:19798`；
+此时请在 fnOS/Nginx 层为 FluxDrive 增加 HTTPS 反向代理，并把 `ui/config`
+中的 `protocol`/`port` 改为代理入口，或直接使用直连 HTTP 地址访问。
 
 ## 本地打包
 
