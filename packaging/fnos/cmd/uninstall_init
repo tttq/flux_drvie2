@@ -1,0 +1,4 @@
+#!/bin/bash
+# 卸载前停止服务，不删除用户配置与数据。
+"$(dirname "$0")/main" stop >/dev/null 2>&1 || true
+exit 0

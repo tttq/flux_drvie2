@@ -1,0 +1,4 @@
+#!/bin/bash
+# 升级前停止旧进程；配置和数据保留在 TRIM_PKGETC / TRIM_PKGVAR。
+"$(dirname "$0")/main" stop >/dev/null 2>&1 || true
+exit 0

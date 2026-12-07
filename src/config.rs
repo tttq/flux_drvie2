@@ -32,6 +32,10 @@ pub struct ServerConfig {
     pub public_url: Option<String>,
     /// 允许跨域访问管理 API 的来源，空表示仅同源。
     pub cors_origins: Vec<String>,
+    /// 是否允许管理后台被 iframe 嵌入（fnOS 等内部面板需要开启）。
+    pub iframe_embedding: bool,
+    /// 允许嵌入的来源；为空且开启 iframe 时使用 `*`。
+    pub frame_ancestors: Vec<String>,
     /// 并行工作线程数，None 表示按 CPU 核数自动决定。
     pub worker_threads: Option<usize>,
 }
@@ -45,6 +49,8 @@ impl Default for ServerConfig {
             temp_dir: None,
             public_url: None,
             cors_origins: Vec::new(),
+            iframe_embedding: false,
+            frame_ancestors: Vec::new(),
             worker_threads: None,
         }
     }
@@ -318,7 +324,7 @@ impl AppConfig {
         let path = path.as_ref();
         if !path.exists() {
             return Err(FluxError::Config(format!(
-                "配置文件不存在: {}（可使用 --init-config 生成）",
+                "配置文件不存在: {}（可使用 --init-config --config <路径> 生成）",
                 path.display()
             )));
         }
@@ -402,6 +408,18 @@ impl AppConfig {
     pub fn validate(&self) -> Result<()> {
         if self.server.port == 0 {
             return Err(FluxError::Config("server.port 不能为 0".into()));
+        }
+        for source in &self.server.frame_ancestors {
+            let source = source.trim();
+            if source.is_empty()
+                || source
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == ';' || ch == '"')
+            {
+                return Err(FluxError::Config(format!(
+                    "server.frame_ancestors 包含无效来源: {source:?}"
+                )));
+            }
         }
         if let Some(port) = self.webdav.port {
             if port == 0 {
@@ -659,6 +677,16 @@ mod tests {
                 options: toml::Table::new(),
             });
         }
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_iframe_sources() {
+        let mut cfg = AppConfig::default();
+        cfg.server.iframe_embedding = true;
+        cfg.server.frame_ancestors = vec!["https://nas.example.com".into(), "*".into()];
+        cfg.validate().unwrap();
+        cfg.server.frame_ancestors = vec!["https://nas.example.com; script-src *".into()];
         assert!(cfg.validate().is_err());
     }
 }

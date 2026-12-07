@@ -88,7 +88,7 @@
 | 模块 | 选型 Crate / 技术 | 说明 |
 | --- | --- | --- |
 | 异步运行时 | `tokio` | 全异步多线程调度，支撑高并发 IO 场景 |
-| FUSE 挂载 | `fuser` | Rust 生态成熟 FUSE 实现，支持 Linux/macOS/Windows 全平台 |
+| FUSE 挂载 | `fuser` | Rust 生态成熟的 FUSE 实现，仅 Unix 启用；Windows 使用 WebDAV |
 | Web 框架 | `axum` + `hyper` | 高性能异步 Web 框架，承载 WebDAV 与管理后台 API |
 | HTTP 客户端 | `reqwest` | 异步连接池、范围请求、重试退避，适配云盘 API 调用 |
 | 元数据存储 | `sqlx` + `SQLite` | 编译期 SQL 校验，零运行时开销，持久化 inode 与属性 |
@@ -951,7 +951,18 @@ async fn concurrent_read(
 
 ### 10.2 典型配置文件（config.toml）
 
+启动时必须显式传入 `--config`，不再自动使用默认路径：
+
 ```
+[server]
+listen = "0.0.0.0"
+port = 19798
+data_dir = "./data"
+# 允许被 fnOS / 内部管理面板 iframe 嵌入
+iframe_embedding = false
+# 为空且 iframe_embedding=true 时允许任意来源
+frame_ancestors = []
+
 [mount]
 path = "/CloudNAS"
 allow_other = true
@@ -1002,6 +1013,9 @@ mount_path = "/pan115"
 ### 10.3 启动与访问
 
 ```
+# 生成配置（--config 必填）
+./flux_drive2 --init-config --config config.toml
+
 # 前台运行
 ./flux_drive2 --config config.toml
 
@@ -1011,6 +1025,21 @@ mount_path = "/pan115"
 
 - 管理后台访问：`http://NAS_IP:19798`
 - WebDAV 访问地址：`http://NAS_IP:19798/dav`
+- 嵌入 iframe：在配置中开启 `server.iframe_embedding = true`，服务端会发送
+  `Content-Security-Policy: frame-ancestors ...`，允许内部面板嵌入；默认关闭以防点击劫持。
+
+### 10.4 GitHub Actions 多平台构建
+
+`.github/workflows/release.yml` 在推送 `v*` 标签或手动触发时执行：
+
+- Windows x86_64：`.zip`
+- Linux x86_64：`.tar.gz`
+- macOS Intel / Apple Silicon：`.tar.gz`（预编译包默认关闭 FUSE，避免依赖 macFUSE；WebDAV 可用）
+- 飞牛 fnOS x86：`.fpk`，使用官方 `fnpack` 打包，桌面入口为 `iframe` 类型
+- Release 自动附加 `SHA256SUMS`
+
+飞牛应用模板位于 `packaging/fnos`。安装时会生成
+`$TRIM_PKGETC/config.toml`，首次登录后请立刻修改默认密码。
 
 ---
 

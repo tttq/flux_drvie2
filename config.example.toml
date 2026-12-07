@@ -1,5 +1,6 @@
 # FluxDrive 配置示例
-# 复制为 config.toml 后修改；所有字段均有默认值，可只保留需要覆盖的项。
+# 启动必须通过 --config 指定配置文件；复制本文件为 config.toml 后修改。
+# 所有字段均有默认值，可只保留需要覆盖的项。
 # 环境变量覆盖：FLUX_LISTEN / FLUX_PORT / FLUX_DATA_DIR / FLUX_LOG_LEVEL / FLUX_ADMIN_PASSWORD
 
 [server]
@@ -9,6 +10,10 @@ data_dir = "./data"
 # temp_dir = "./data/temp"
 # public_url = "https://flux.example.com"
 cors_origins = []
+# 允许被 fnOS 等内部面板 iframe 嵌入；默认关闭以防点击劫持
+iframe_embedding = false
+# 为空且 iframe_embedding=true 时允许任意来源；也可填 https://nas.example.com
+frame_ancestors = []
 # worker_threads = 4
 
 [mount]

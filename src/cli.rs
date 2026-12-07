@@ -15,8 +15,8 @@ use tracing_subscriber::EnvFilter;
     about = "FluxDrive —— 将多云盘聚合为本地文件系统（FUSE / WebDAV / 管理后台）"
 )]
 struct Cli {
-    /// 配置文件路径
-    #[arg(short, long, default_value = "config.toml")]
+    /// 配置文件路径（必填；可先用 --init-config 生成）
+    #[arg(short, long, value_name = "FILE")]
     config: PathBuf,
     /// 生成配置文件后退出
     #[arg(long)]
@@ -74,7 +74,7 @@ fn run_inner(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let mut cfg = AppConfig::load_or_default(&cli.config)?;
+    let mut cfg = AppConfig::load(&cli.config)?;
     cfg.apply_env();
     if let Some(listen) = cli.listen {
         cfg.server.listen = listen;
@@ -222,4 +222,16 @@ fn daemonize(cfg: &AppConfig) -> Result<()> {
     // Windows 没有 daemon() 的父进程自动退出语义，必须在这里结束父进程，
     // 否则父进程会继续初始化并占用同一监听端口。
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_argument_is_required() {
+        assert!(Cli::try_parse_from(["flux_drive2"]).is_err());
+        let cli = Cli::try_parse_from(["flux_drive2", "--config", "my.toml"]).unwrap();
+        assert_eq!(cli.config, PathBuf::from("my.toml"));
+    }
 }

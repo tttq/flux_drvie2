@@ -1,0 +1,22 @@
+#!/bin/bash
+# 安装完成后准备配置与数据目录；不覆盖用户已有配置。
+set -e
+
+CONFIG="${TRIM_PKGETC}/config.toml"
+TEMPLATE="${TRIM_APPDEST}/server/config.template.toml"
+
+mkdir -p "${TRIM_PKGETC}" "${TRIM_PKGVAR}/data"
+if [ ! -f "${CONFIG}" ]; then
+    if [ ! -f "${TEMPLATE}" ]; then
+        echo "缺少配置模板：${TEMPLATE}" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+        exit 1
+    fi
+    sed "s|__DATA_DIR__|${TRIM_PKGVAR}/data|g" "${TEMPLATE}" > "${CONFIG}"
+    chmod 600 "${CONFIG}"
+    echo "已生成 ${CONFIG}，默认账号 admin/admin，请尽快修改密码。" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
+fi
+
+if [ -f "${TRIM_APPDEST}/server/flux_drive2" ]; then
+    chmod +x "${TRIM_APPDEST}/server/flux_drive2"
+fi
+exit 0

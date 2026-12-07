@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "fluxdrive.main": {
+      "title": "FluxDrive",
+      "icon": "images/icon-{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "port": "19798",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

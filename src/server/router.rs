@@ -5,13 +5,14 @@ use crate::server::frontend;
 use crate::server::ServerState;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 pub fn build(state: ServerState) -> Router {
@@ -19,6 +20,7 @@ pub fn build(state: ServerState) -> Router {
     let api = api_router();
     let cors_origins = state.cfg.server.cors_origins.clone();
     let admin_enabled = state.cfg.admin.enable;
+    let frame_policy = frame_policy(&state.cfg);
     let mut router = Router::new();
     if admin_enabled {
         router = router
@@ -35,7 +37,11 @@ pub fn build(state: ServerState) -> Router {
         .with_state(state)
         .layer(DefaultBodyLimit::disable())
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http());
+        .layer(TraceLayer::new_for_http())
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("content-security-policy"),
+            frame_policy,
+        ));
 
     // 未配置跨域来源时保持同源策略；只有明确配置的 origin 才允许携带 Cookie 的跨域请求。
     if cors_origins.is_empty() {
@@ -57,6 +63,27 @@ pub fn build(state: ServerState) -> Router {
     )
 }
 
+fn frame_policy(cfg: &crate::config::AppConfig) -> HeaderValue {
+    let value = if cfg.server.iframe_embedding {
+        let sources: Vec<&str> = cfg
+            .server
+            .frame_ancestors
+            .iter()
+            .map(|source| source.trim())
+            .filter(|source| !source.is_empty())
+            .collect();
+        if sources.is_empty() {
+            "frame-ancestors *".to_string()
+        } else {
+            format!("frame-ancestors {}", sources.join(" "))
+        }
+    } else {
+        "frame-ancestors 'none'".to_string()
+    };
+    HeaderValue::from_str(&value)
+        .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'none'"))
+}
+
 async fn webdav_route(
     State(state): State<ServerState>,
     method: Method,
@@ -72,6 +99,7 @@ async fn admin_disabled() -> StatusCode {
 }
 
 pub(crate) fn build_admin_only(state: ServerState) -> Router {
+    let frame_policy = frame_policy(&state.cfg);
     Router::new()
         .nest("/api", api_router())
         .fallback(get(frontend::static_handler))
@@ -79,6 +107,10 @@ pub(crate) fn build_admin_only(state: ServerState) -> Router {
         .layer(DefaultBodyLimit::disable())
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("content-security-policy"),
+            frame_policy,
+        ))
 }
 
 pub(crate) fn build_webdav_only(state: ServerState) -> Router {
@@ -170,4 +202,31 @@ async fn api_not_found() -> Response {
         "data": null,
     }));
     (StatusCode::NOT_FOUND, body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_policy;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn frame_policy_defaults_to_deny() {
+        let cfg = AppConfig::default();
+        assert_eq!(
+            frame_policy(&cfg).to_str().unwrap(),
+            "frame-ancestors 'none'"
+        );
+    }
+
+    #[test]
+    fn frame_policy_allows_configured_origins() {
+        let mut cfg = AppConfig::default();
+        cfg.server.iframe_embedding = true;
+        assert_eq!(frame_policy(&cfg).to_str().unwrap(), "frame-ancestors *");
+        cfg.server.frame_ancestors = vec!["https://nas.example.com".into()];
+        assert_eq!(
+            frame_policy(&cfg).to_str().unwrap(),
+            "frame-ancestors https://nas.example.com"
+        );
+    }
 }

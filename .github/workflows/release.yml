@@ -1,0 +1,176 @@
+name: Build Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test and lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --all-features
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cargo_args: ""
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            cargo_args: ""
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            # GitHub 托管 runner 没有 macFUSE，预编译包关闭 FUSE，保留 WebDAV/管理后台
+            cargo_args: "--no-default-features"
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            cargo_args: "--no-default-features"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.cargo_args }}
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "fluxdrive-${{ matrix.name }}"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/flux_drive2.exe" "$stage/flux_drive2.exe"
+          Copy-Item "config.example.toml" "$stage/config.example.toml"
+          Copy-Item "Readme.md" "$stage/README.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip"
+      - name: Package (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="fluxdrive-${{ matrix.name }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/flux_drive2" "dist/$name/flux_drive2"
+          cp config.example.toml "dist/$name/config.example.toml"
+          cp Readme.md "dist/$name/README.md"
+          tar -C "dist/$name" -czf "dist/$name.tar.gz" .
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  fnos:
+    name: Build fnOS FPK
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Linux build
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: incoming
+      - name: Extract Linux build
+        shell: bash
+        run: |
+          mkdir -p incoming/linux
+          tar -xzf incoming/fluxdrive-linux-x86_64.tar.gz -C incoming/linux
+          chmod +x incoming/linux/flux_drive2
+      - name: Install fnpack
+        shell: bash
+        run: |
+          curl -fL https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64 -o "$RUNNER_TEMP/fnpack"
+          chmod +x "$RUNNER_TEMP/fnpack"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/fnpack" --help | head -5
+      - name: Stage FPK
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          rm -rf build/fnos
+          mkdir -p build
+          cp -a packaging/fnos build/fnos
+          cp incoming/linux/flux_drive2 build/fnos/app/server/flux_drive2
+          chmod +x build/fnos/app/server/flux_drive2 build/fnos/cmd/*
+          sed -i "s/^version *=.*/version               = ${VERSION}/" build/fnos/manifest
+          echo "FPK_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "FPK version: ${VERSION}"
+      - name: Build FPK
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd build/fnos
+          fnpack build --nosign
+          mv fluxdrive.fpk "../../dist/fluxdrive-${FPK_VERSION}-fnos-x86_64.fpk"
+      - name: Upload FPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnos-x86_64
+          path: dist/*.fpk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, fnos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

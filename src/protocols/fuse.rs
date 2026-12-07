@@ -5,7 +5,7 @@
 
 use crate::config::MountConfig;
 use crate::core::vfs::VfsCore;
-use crate::utils::error::{FluxError, Result};
+use crate::utils::error::Result;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -33,24 +33,24 @@ impl From<&MountConfig> for FuseOptions {
 }
 
 pub fn supported() -> bool {
-    cfg!(unix)
+    cfg!(all(unix, feature = "fuse"))
 }
 
 pub async fn mount(vfs: VfsCore, mount_point: PathBuf, options: FuseOptions) -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "fuse"))]
     {
         unix::mount(vfs, mount_point, options).await
     }
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, feature = "fuse")))]
     {
         let _ = (vfs, mount_point, options);
-        Err(FluxError::Unsupported(
-            "当前平台不支持 FUSE 挂载（Windows 请使用 WebDAV 或管理后台）".into(),
+        Err(crate::utils::error::FluxError::Unsupported(
+            "当前构建未启用 FUSE 挂载（macOS 请安装 macFUSE 后自行启用 fuse 特性；Windows 请使用 WebDAV 或管理后台）".into(),
         ))
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "fuse"))]
 mod unix {
     use super::{FuseOptions, VfsCore};
     use crate::core::permission::{check_posix, ProcessPolicy};
@@ -84,7 +84,7 @@ mod unix {
             FileAttr {
                 ino: node.inode as u64,
                 size: node.size,
-                blocks: (node.size + 511) / 512,
+                blocks: node.size.div_ceil(512),
                 atime: mtime,
                 mtime,
                 ctime,
@@ -102,10 +102,6 @@ mod unix {
                 blksize: 4096,
                 flags: 0,
             }
-        }
-
-        fn reply_error(&self, err: FluxError, reply: impl FnOnce(i32)) {
-            reply(err.errno());
         }
     }
 

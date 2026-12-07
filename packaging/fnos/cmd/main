@@ -1,0 +1,99 @@
+#!/bin/bash
+# FluxDrive fnOS 生命周期入口：start / stop / status。
+set -u
+
+BIN="${TRIM_APPDEST}/server/flux_drive2"
+CONFIG="${TRIM_PKGETC}/config.toml"
+PID_FILE="${TRIM_PKGVAR}/fluxdrive.pid"
+LOG_FILE="${TRIM_PKGVAR}/fluxdrive.log"
+
+mkdir -p "${TRIM_PKGVAR}"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+fail() {
+    log_msg "$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "${TRIM_TEMP_LOGFILE}"
+    fi
+    exit 1
+}
+
+is_running() {
+    if [ ! -f "${PID_FILE}" ]; then
+        return 1
+    fi
+    local pid
+    pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "${PID_FILE}"
+    return 1
+}
+
+start_process() {
+    if is_running; then
+        return 0
+    fi
+    if [ ! -f "${CONFIG}" ]; then
+        fail "配置文件不存在：${CONFIG}。请先在应用中完成配置或手动创建。"
+    fi
+    if [ ! -f "${BIN}" ]; then
+        fail "可执行文件不存在：${BIN}"
+    fi
+    chmod +x "${BIN}" 2>/dev/null || true
+    log_msg "starting FluxDrive with ${CONFIG}"
+    nohup "${BIN}" --config "${CONFIG}" >> "${LOG_FILE}" 2>&1 &
+    echo $! > "${PID_FILE}"
+    sleep 1
+    if is_running; then
+        log_msg "FluxDrive started, pid=$(cat "${PID_FILE}")"
+        return 0
+    fi
+    fail "FluxDrive 启动失败，请查看 ${LOG_FILE}"
+}
+
+stop_process() {
+    if ! is_running; then
+        rm -f "${PID_FILE}"
+        return 0
+    fi
+    local pid
+    pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+    log_msg "stopping FluxDrive, pid=${pid}"
+    kill -TERM "${pid}" 2>/dev/null || true
+    local count=0
+    while is_running && [ "${count}" -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    if is_running; then
+        kill -KILL "${pid}" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "${PID_FILE}"
+    log_msg "FluxDrive stopped"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process
+        ;;
+    stop)
+        stop_process
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        else
+            exit 3
+        fi
+        ;;
+    *)
+        exit 1
+        ;;
+esac

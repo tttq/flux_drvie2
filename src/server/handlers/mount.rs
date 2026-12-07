@@ -104,7 +104,7 @@ pub async fn start_fuse(
 }
 
 pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "fuse"))]
     {
         let path = state
             .fuse_mount
@@ -135,15 +135,19 @@ pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> Api
         match result {
             Ok(Ok(())) => {
                 *state.fuse_mount.lock().expect("fuse mount poisoned") = None;
-                Ok(json!({ "ok": true }))
+                ok(json!({ "ok": true }))
             }
             Ok(Err(err)) => Err(err.into()),
             Err(err) => Err(FluxError::Internal(format!("卸载任务异常: {err}")).into()),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, feature = "fuse")))]
     {
         let _ = &state;
-        Err(FluxError::Unsupported("当前平台不支持 FUSE（Windows 请使用 WebDAV）".into()).into())
+        Err(FluxError::Unsupported(
+            "当前构建不支持 FUSE 挂载（Windows 请使用 WebDAV；macOS 预编译包未启用 macFUSE）"
+                .into(),
+        )
+        .into())
     }
 }

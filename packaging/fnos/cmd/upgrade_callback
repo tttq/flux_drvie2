@@ -1,0 +1,4 @@
+#!/bin/bash
+# 升级后确保配置与数据目录存在；已有配置不会被覆盖。
+"$(dirname "$0")/install_callback" >/dev/null 2>&1 || true
+exit 0

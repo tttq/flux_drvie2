@@ -1,0 +1,28 @@
+# FluxDrive fnOS 配置模板
+# 安装时由 cmd/install_callback 复制为 $TRIM_PKGETC/config.toml。
+# 首次使用请修改 admin.password，然后重启应用。
+
+[server]
+listen = "0.0.0.0"
+port = 19798
+data_dir = "__DATA_DIR__"
+# fnOS 桌面以 iframe 打开本应用，必须允许被嵌入
+iframe_embedding = true
+# 留空表示允许任意内部来源；也可限制为 https://your-nas.example.com
+frame_ancestors = []
+
+[admin]
+username = "admin"
+password = "admin"
+
+[webdav]
+enable = true
+path = "/dav"
+
+[mount]
+# fnOS 包用户通常没有 /dev/fuse 权限，默认不自动挂载
+auto_mount = false
+
+[logging]
+level = "info"
+format = "text"
