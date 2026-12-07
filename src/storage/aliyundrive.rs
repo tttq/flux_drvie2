@@ -26,6 +26,12 @@ const PAGE_LIMIT: u32 = 200;
 #[derive(Debug, Deserialize)]
 struct AliyunOptions {
     refresh_token: String,
+    /// 网页扫码后刚换到的 access_token；用来避免授权成功后又立刻请求中转刷新。
+    #[serde(default)]
+    access_token: String,
+    /// 与 access_token 配套的有效期（秒）。
+    #[serde(default)]
+    expires_in: Option<u64>,
     #[serde(default)]
     client_id: String,
     #[serde(default)]
@@ -36,6 +42,9 @@ struct AliyunOptions {
     root: Option<String>,
     #[serde(default)]
     api_base: Option<String>,
+    /// `web` 表示使用网页扫码授权得到的 refresh_token。
+    #[serde(default)]
+    auth_mode: Option<String>,
     #[serde(default)]
     read_only: bool,
 }
@@ -51,6 +60,7 @@ pub struct AliyunDriveProvider {
     api_base: String,
     client_id: String,
     client_secret: String,
+    web_mode: bool,
     read_only: bool,
     root: String,
     http: HttpClient,
@@ -72,11 +82,20 @@ impl AliyunDriveProvider {
         if opts.refresh_token.trim().is_empty() {
             return Err(StorageError::Config("阿里云盘缺少 refresh_token".into()));
         }
-        if opts.client_id.trim().is_empty() || opts.client_secret.trim().is_empty() {
+        let web_mode = opts.auth_mode.as_deref() == Some("web")
+            || (opts.client_id.trim().is_empty() && opts.client_secret.trim().is_empty());
+        if !web_mode && (opts.client_id.trim().is_empty() || opts.client_secret.trim().is_empty()) {
             return Err(StorageError::Config(
-                "阿里云盘需要 client_id 与 client_secret（开放平台应用凭证）".into(),
+                "阿里云盘需要 client_id 与 client_secret，或使用网页扫码授权".into(),
             ));
         }
+        let access_token = opts.access_token;
+        let expires_at = if access_token.is_empty() {
+            Instant::now()
+        } else {
+            let expires = opts.expires_in.unwrap_or(3600).max(120);
+            Instant::now() + Duration::from_secs(expires.saturating_sub(90))
+        };
         Ok(Self {
             id: id.into(),
             api_base: opts
@@ -86,13 +105,14 @@ impl AliyunDriveProvider {
                 .to_string(),
             client_id: opts.client_id,
             client_secret: opts.client_secret,
+            web_mode,
             read_only: opts.read_only,
             root: opts.root.unwrap_or_else(|| "root".into()),
             http,
             token: Mutex::new(TokenState {
-                access_token: String::new(),
+                access_token,
                 refresh_token: opts.refresh_token,
-                expires_at: Instant::now(),
+                expires_at,
             }),
             refresh_lock: AsyncMutex::new(()),
             drive_id: OnceCell::new(),
@@ -119,6 +139,9 @@ impl AliyunDriveProvider {
             let state = self.token.lock().expect("aliyun token poisoned");
             state.refresh_token.clone()
         };
+        if self.web_mode {
+            return self.refresh_web(&refresh_token).await;
+        }
         let url = format!("{}/oauth/access_token", self.api_base);
         let body = json!({
             "grant_type": "refresh_token",
@@ -138,6 +161,69 @@ impl AliyunDriveProvider {
             return Err(map_api_error(status, &text));
         };
         let payload: RefreshResponse = resp.json().await.map_err(StorageError::from)?;
+        let expires = payload.expires_in.unwrap_or(7200).max(120);
+        let mut state = self.token.lock().expect("aliyun token poisoned");
+        state.access_token = payload.access_token;
+        if let Some(new_refresh) = payload.refresh_token {
+            if !new_refresh.is_empty() {
+                state.refresh_token = new_refresh;
+            }
+        }
+        state.expires_at = Instant::now() + Duration::from_secs(expires.saturating_sub(90));
+        Ok(state.access_token.clone())
+    }
+
+    /// 网页扫码模式：优先通过社区 token 中转换成开放平台可用的令牌；
+    /// 中转不可用时再退回官方网页刷新端点。
+    async fn refresh_web(&self, refresh_token: &str) -> StorageResult<String> {
+        let proxy = crate::storage::builtin_apps::aliyun_token_proxy();
+        let resp = self
+            .http
+            .raw()
+            .get(&proxy)
+            .query(&[
+                ("refresh_ui", refresh_token),
+                ("server_use", "true"),
+                ("driver_txt", "alicloud_qr"),
+            ])
+            .send()
+            .await;
+        if let Ok(resp) = resp {
+            if resp.status().is_success() {
+                if let Ok(payload) = resp.json::<RefreshResponse>().await {
+                    if let (Some(access), Some(refresh)) =
+                        (Some(payload.access_token), payload.refresh_token)
+                    {
+                        if !access.is_empty() && !refresh.is_empty() {
+                            let expires = payload.expires_in.unwrap_or(7200).max(120);
+                            let mut state = self.token.lock().expect("aliyun token poisoned");
+                            state.access_token = access;
+                            state.refresh_token = refresh;
+                            state.expires_at =
+                                Instant::now() + Duration::from_secs(expires.saturating_sub(90));
+                            return Ok(state.access_token.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let resp = self
+            .http
+            .raw()
+            .post("https://auth.alipan.com/v2/account/token")
+            .json(&json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }))
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if status >= 400 {
+            return Err(map_api_error(status, &text));
+        }
+        let payload: RefreshResponse = serde_json::from_str(&text).map_err(StorageError::from)?;
         let expires = payload.expires_in.unwrap_or(7200).max(120);
         let mut state = self.token.lock().expect("aliyun token poisoned");
         state.access_token = payload.access_token;
@@ -391,6 +477,18 @@ impl StorageProvider for AliyunDriveProvider {
     }
 
     async fn refresh_auth(&self) -> StorageResult<()> {
+        // 刚扫码换到的 access_token 可能仍有很长有效期；先验证，避免立刻再请求中转。
+        let has_access = {
+            let state = self.token.lock().expect("aliyun token poisoned");
+            !state.access_token.is_empty() && state.expires_at > Instant::now()
+        };
+        if has_access {
+            match self.drive_id().await {
+                Ok(_) => return Ok(()),
+                Err(StorageError::Auth(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
         {
             let mut state = self.token.lock().expect("aliyun token poisoned");
             state.expires_at = Instant::now();
@@ -412,6 +510,15 @@ impl StorageProvider for AliyunDriveProvider {
                 .saturating_duration_since(Instant::now())
                 .as_secs(),
         )
+    }
+
+    async fn export_credentials(&self) -> Option<Value> {
+        let state = self.token.lock().expect("aliyun token poisoned");
+        if state.refresh_token.is_empty() {
+            None
+        } else {
+            Some(json!({ "refresh_token": state.refresh_token }))
+        }
     }
 
     async fn list_dir(&self, dir_id: &str) -> StorageResult<Vec<FileMeta>> {
@@ -640,6 +747,7 @@ impl StorageProvider for AliyunDriveProvider {
             api_base: self.api_base.clone(),
             client_id: self.client_id.clone(),
             client_secret: self.client_secret.clone(),
+            web_mode: self.web_mode,
             read_only: self.read_only,
             root: self.root.clone(),
             http: self.http.clone(),
@@ -659,6 +767,53 @@ impl StorageProvider for AliyunDriveProvider {
             drive_id_override: self.drive_id_override.clone(),
             download_cache: Mutex::new(HashMap::new()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PerformanceConfig;
+
+    #[test]
+    fn web_mode_allows_empty_client_credentials() {
+        let http = HttpClient::new(&PerformanceConfig::default(), 0).expect("http client");
+        let provider =
+            AliyunDriveProvider::new("test", &json!({"refresh_token": "web-refresh-token"}), http)
+                .expect("web mode provider");
+        assert!(provider.web_mode);
+        assert_eq!(provider.api_base, API_BASE);
+    }
+
+    #[test]
+    fn open_mode_still_requires_client_credentials() {
+        let http = HttpClient::new(&PerformanceConfig::default(), 0).expect("http client");
+        let err = AliyunDriveProvider::new(
+            "test",
+            &json!({"refresh_token": "r", "client_id": "only-id"}),
+            http,
+        )
+        .err()
+        .expect("missing secret should fail");
+        assert!(err.to_string().contains("client_secret"));
+    }
+
+    #[test]
+    fn web_mode_keeps_fresh_access_token_without_immediate_refresh() {
+        let http = HttpClient::new(&PerformanceConfig::default(), 0).expect("http client");
+        let provider = AliyunDriveProvider::new(
+            "test",
+            &json!({
+                "refresh_token": "web-refresh-token",
+                "access_token": "fresh-access-token",
+                "expires_in": 7200
+            }),
+            http,
+        )
+        .expect("web mode provider");
+        let state = provider.token.lock().expect("token state");
+        assert_eq!(state.access_token, "fresh-access-token");
+        assert!(state.expires_at > Instant::now());
     }
 }
 

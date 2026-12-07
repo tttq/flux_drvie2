@@ -37,7 +37,7 @@ pub struct ServerState {
     pub tasks: Arc<TaskManager>,
     pub sessions: Arc<Mutex<HashMap<String, Session>>>,
     pub login_attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
-    /// 网盘官方 OAuth 登录的临时状态；只保存在内存，重启后需重新授权。
+    /// 网盘扫码/设备码授权的临时会话；只保存在内存，重启后需重新授权。
     pub oauth_pending: handlers::oauth::OAuthPending,
     pub started_at: Instant,
     pub webdav_enabled: Arc<AtomicBool>,

@@ -29,6 +29,8 @@ struct BaiduOptions {
     #[serde(default, alias = "client_secret")]
     secret_key: String,
     #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
     refresh_token: String,
     #[serde(default)]
     access_token: String,
@@ -69,12 +71,21 @@ impl BaiduPanProvider {
                 "百度网盘需要 refresh_token 或 access_token".into(),
             ));
         }
-        if !opts.refresh_token.is_empty() && (opts.app_key.is_empty() || opts.secret_key.is_empty())
+        let (app_key, secret_key) = if opts.auth_mode.as_deref() == Some("device")
+            || (opts.app_key.trim().is_empty() && opts.secret_key.trim().is_empty())
         {
+            // 网页设备码授权模式：使用公开的客户端身份，用户无需填写开放平台应用参数。
+            (
+                crate::storage::builtin_apps::baidu_device_app_key(),
+                crate::storage::builtin_apps::baidu_device_secret_key(),
+            )
+        } else if opts.app_key.trim().is_empty() || opts.secret_key.trim().is_empty() {
             return Err(StorageError::Config(
-                "使用 refresh_token 时需要同时提供 app_key 与 secret_key".into(),
+                "百度网盘 app_key 与 secret_key 必须同时填写，或全部留空使用内置授权".into(),
             ));
-        }
+        } else {
+            (opts.app_key, opts.secret_key)
+        };
         let expires = if opts.access_token.is_empty() {
             Instant::now()
         } else {
@@ -82,8 +93,8 @@ impl BaiduPanProvider {
         };
         Ok(Self {
             id: id.into(),
-            app_key: opts.app_key,
-            secret_key: opts.secret_key,
+            app_key,
+            secret_key,
             read_only: opts.read_only,
             root: opts.root.unwrap_or_else(|| "/".into()),
             http,
@@ -433,6 +444,15 @@ impl StorageProvider for BaiduPanProvider {
                 .saturating_duration_since(Instant::now())
                 .as_secs(),
         )
+    }
+
+    async fn export_credentials(&self) -> Option<serde_json::Value> {
+        let state = self.token.lock().expect("baidu token poisoned");
+        if state.refresh_token.is_empty() {
+            None
+        } else {
+            Some(serde_json::json!({ "refresh_token": state.refresh_token }))
+        }
     }
 
     async fn list_dir(&self, dir_id: &str) -> StorageResult<Vec<FileMeta>> {
@@ -818,5 +838,27 @@ pub fn caps_preview() -> ProviderCapabilities {
         quota: true,
         sha1: false,
         md5: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PerformanceConfig;
+
+    #[test]
+    fn empty_app_credentials_use_builtin_device_identity() {
+        let http = HttpClient::new(&PerformanceConfig::default(), 0).expect("http client");
+        let provider = BaiduPanProvider::new(
+            "test",
+            &serde_json::json!({"refresh_token": "device-refresh-token"}),
+            http,
+        )
+        .expect("device mode provider");
+        assert_eq!(
+            provider.app_key,
+            crate::storage::builtin_apps::baidu_device_app_key()
+        );
+        assert!(!provider.secret_key.is_empty());
     }
 }

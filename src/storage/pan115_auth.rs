@@ -157,6 +157,17 @@ pub async fn start(http: &HttpClient, client_id: &str) -> Result<Value, StorageE
         return Err(StorageError::Auth("115 二维码图片为空".into()));
     }
     let image = format!("data:image/png;base64,{}", STANDARD.encode(&image));
+    let qrcode_svg = if qrcode.is_empty() {
+        None
+    } else {
+        qrcode::QrCode::new(qrcode.as_bytes()).ok().map(|code| {
+            code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .dark_color(qrcode::render::svg::Color("#111827"))
+                .light_color(qrcode::render::svg::Color("#ffffff"))
+                .build()
+        })
+    };
 
     Ok(json!({
         "uid": uid,
@@ -164,6 +175,7 @@ pub async fn start(http: &HttpClient, client_id: &str) -> Result<Value, StorageE
         "sign": sign,
         "qrcode": qrcode,
         "qrcode_image": image,
+        "qrcode_svg": qrcode_svg,
         "code_verifier": pkce.verifier,
         "expires_in": 300,
     }))

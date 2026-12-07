@@ -54,6 +54,7 @@ pub struct CloudBrowseInput {
 
 #[derive(Debug, Deserialize)]
 pub struct Pan115QrStart {
+    #[serde(default)]
     pub client_id: String,
 }
 
@@ -390,11 +391,15 @@ pub async fn pan115_qrcode(
     _auth: AuthUser,
     Json(input): Json<Pan115QrStart>,
 ) -> ApiResult<Value> {
-    let client_id = input.client_id.trim();
+    let client_id = if input.client_id.trim().is_empty() {
+        crate::storage::builtin_apps::pan115_device_app_id()
+    } else {
+        input.client_id.trim().to_string()
+    };
     if !(4..=32).contains(&client_id.len()) || !client_id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(FluxError::Invalid("请填写有效的 115 开放平台 AppID（纯数字）".into()).into());
+        return Err(FluxError::Invalid("115 授权 AppID 配置无效".into()).into());
     }
-    let data = crate::storage::pan115_auth::start(state.storages.http(), client_id).await?;
+    let data = crate::storage::pan115_auth::start(state.storages.http(), &client_id).await?;
     ok(data)
 }
 

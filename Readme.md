@@ -73,7 +73,7 @@
 
 #### 场景2：可视化配置（Topcoat 后台添加阿里云盘）
 
-1. 用户在 Topcoat 管理界面填写授权信息、提交表单
+1. 用户在 Topcoat 管理界面选择云盘类型，点击“授权登录”并在官方页面扫码/输入设备码确认
 2. 前端通过 REST API 将请求发送至 axum 后端
 3. 后端调用云盘适配层完成授权校验，生成云盘实例
 4. 实例注册至存储管理器，同步更新元数据缓存与挂载配置
@@ -887,22 +887,23 @@ async fn concurrent_read(
 
 ### 8.1 阿里云盘 Open
 
-- 授权：OAuth2 官方授权页（`openapi.alipan.com/oauth/authorize`），填写 Client ID / Client Secret 后跳转；授权成功自动回写并校验 Refresh Token
+- 授权：网页扫码授权。点击“授权登录”后弹出阿里云盘官方扫码页，用 App 扫码并确认；服务端自动换 token 并写回，不再要求用户填写开放平台 Client ID / Client Secret / 回调地址
 - 续期：后台每 5 分钟检查，令牌剩余不足 15 分钟时自动刷新；失败写入 `last_error`
 - 核心能力：官方开放 API，支持完整文件操作、分片上传、范围下载
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
-- 适配要点：实现请求限流与退避重试，规避接口频率限制
+- 适配要点：实现请求限流与退避重试，规避接口频率限制；网页扫码模式的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
+- 隐私说明：扫码与授权都在阿里云盘官方页面完成，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
 
 ### 8.2 115 网盘
 
-- 授权：115 开放平台扫码授权（OAuth 2.0 Device Code + PKCE）；扫码确认后自动写入 Access Token / Refresh Token，并支持定期刷新
+- 授权：设备码扫码授权，内置公开 AppID；点击“扫码授权登录”后用 115 App 扫码确认，Access Token / Refresh Token 自动写回，用户无需填写 AppID
 - 凭证：刷新产生的新 Token 会加密回写数据库，重启后无需重新扫码
 - 核心能力：官方开放 API，支持完整文件操作与大文件分片上传
 - 适配要点：下载链接有效期短，需按需实时获取；网页版 Cookie 模式未启用，避免 Cookie 泄露与 webapi 风控
 
 ### 8.3 百度网盘
 
-- 授权：OAuth2 官方授权页（`openapi.baidu.com/oauth/2.0/authorize`），填写 AppKey / SecretKey 后跳转；授权成功自动回写凭证
+- 授权：官方设备码授权，内置公开客户端身份；点击“授权登录”后打开百度官方页面，输入页面上的验证码并确认，凭证自动写回，不再要求填写 AppKey / SecretKey / 回调地址
 - 续期：后台按令牌剩余时间自动续期，失败写入 `last_error` 并在云盘列表提示
 - 核心能力：开放平台 API，支持基础文件操作
 - 秒传：MD5 + 分片 MD5 组合校验
@@ -1021,7 +1022,7 @@ encrypt_enabled = true
 [[storages]]
 type = "pan115"
 name = "我的115网盘"
-client_id = "your_app_id"
+# 推荐在 Web 界面点击“扫码授权登录”，令牌自动写入
 access_token = "your_access_token"
 refresh_token = "your_refresh_token"
 mount_path = "/pan115"

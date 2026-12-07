@@ -2,6 +2,7 @@
 
 pub mod aliyundrive;
 pub mod baidupan;
+pub mod builtin_apps;
 pub mod local;
 pub mod manager;
 pub mod pan115;

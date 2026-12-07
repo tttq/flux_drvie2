@@ -122,9 +122,10 @@ root_path = "/"
 cache_enabled = true
 encrypt_enabled = true
 enabled = true
-client_id = "your_app_key"
-client_secret = "your_app_secret"
+# 推荐先在 Web 界面点击“授权登录”扫码，refresh_token 会自动写入；
+# 也可以手工填入已有的 refresh_token。
 refresh_token = "your_refresh_token"
+# auth_mode = "web"   # 扫码授权时自动写入，无需手工配置
 # drive_id = ""
 
 [[storages]]
@@ -132,7 +133,7 @@ type = "pan115"
 name = "115"
 mount_path = "/115"
 enabled = true
-client_id = "your_115_app_id"
+# 在 Web 界面点击“扫码授权登录”，以下令牌会自动写入。
 access_token = "your_115_access_token"
 refresh_token = "your_115_refresh_token"
 root_id = "0"
@@ -141,8 +142,7 @@ root_id = "0"
 # type = "baidupan"
 # name = "百度网盘"
 # mount_path = "/baidu"
-# app_key = "your_app_key"
-# secret_key = "your_secret_key"
+# 先在 Web 界面点击“授权登录”完成设备码授权，refresh_token 会自动写入。
 # refresh_token = "your_refresh_token"
 # root = "/"
 
