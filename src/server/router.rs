@@ -4,15 +4,15 @@ use crate::protocols::webdav_server;
 use crate::server::frontend;
 use crate::server::ServerState;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 pub fn build(state: ServerState) -> Router {
@@ -20,7 +20,6 @@ pub fn build(state: ServerState) -> Router {
     let api = api_router();
     let cors_origins = state.cfg.server.cors_origins.clone();
     let admin_enabled = state.cfg.admin.enable;
-    let frame_policy = frame_policy(&state.cfg);
     let mut router = Router::new();
     if admin_enabled {
         router = router
@@ -34,14 +33,11 @@ pub fn build(state: ServerState) -> Router {
         .route(&base, any(webdav_route))
         .route(&format!("{base}/"), any(webdav_route))
         .route(&format!("{base}/{{*path}}"), any(webdav_route))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(DefaultBodyLimit::disable())
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("content-security-policy"),
-            frame_policy,
-        ));
+        .layer(middleware::from_fn_with_state(state, security_headers));
 
     // 未配置跨域来源时保持同源策略；只有明确配置的 origin 才允许携带 Cookie 的跨域请求。
     if cors_origins.is_empty() {
@@ -61,6 +57,21 @@ pub fn build(state: ServerState) -> Router {
             .allow_methods(Any)
             .allow_headers(Any),
     )
+}
+
+async fn security_headers(State(state): State<ServerState>, req: Request, next: Next) -> Response {
+    // 授权页需要在 FluxDrive 自己的弹框 iframe 中显示；只对 /auth/ 放开同源 frame，
+    // 管理后台其他页面仍保持 frame-ancestors 'none'（或用户配置的白名单）。
+    let policy = if req.uri().path().starts_with("/auth/") {
+        HeaderValue::from_static("frame-ancestors 'self'")
+    } else {
+        frame_policy(&state.cfg)
+    };
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, policy);
+    response
 }
 
 fn frame_policy(cfg: &crate::config::AppConfig) -> HeaderValue {
@@ -99,18 +110,14 @@ async fn admin_disabled() -> StatusCode {
 }
 
 pub(crate) fn build_admin_only(state: ServerState) -> Router {
-    let frame_policy = frame_policy(&state.cfg);
     Router::new()
         .nest("/api", api_router())
         .fallback(get(frontend::static_handler))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(DefaultBodyLimit::disable())
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("content-security-policy"),
-            frame_policy,
-        ))
+        .layer(middleware::from_fn_with_state(state, security_headers))
 }
 
 pub(crate) fn build_webdav_only(state: ServerState) -> Router {
@@ -161,6 +168,7 @@ fn api_router() -> Router<ServerState> {
         .route("/storages/oauth/start", post(oauth::start))
         .route("/storages/oauth/result", get(oauth::result))
         .route("/storages/oauth/complete", post(oauth::complete))
+        .route("/storages/oauth/115/complete", post(oauth::complete_115))
         .route(
             "/storages/{id}",
             get(storage::get_one)

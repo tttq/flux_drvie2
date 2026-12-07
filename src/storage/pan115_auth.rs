@@ -256,6 +256,59 @@ pub async fn poll(
     }))
 }
 
+/// 网页 OAuth 授权码换 Token。官方授权页支持扫码/短信/账号密码，
+/// 回调页只把一次性 code 交给服务端，PKCE verifier 不经过浏览器。
+pub async fn exchange_code(
+    http: &HttpClient,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<Value, StorageError> {
+    validate_client_id(client_id)?;
+    let verifier_ok = (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'));
+    if !verifier_ok {
+        return Err(StorageError::Config(
+            "115 授权会话的 PKCE verifier 无效，请重新发起授权".into(),
+        ));
+    }
+    if code.trim().is_empty() {
+        return Err(StorageError::Auth("115 授权回调缺少 code".into()));
+    }
+    let resp = http
+        .send(|| {
+            http.raw()
+                .post(format!("{QR_BASE}/open/authCodeToToken"))
+                .form(&[
+                    ("client_id", client_id.trim()),
+                    ("code", code.trim()),
+                    ("code_verifier", verifier),
+                    ("redirect_uri", redirect_uri),
+                ])
+        })
+        .await?;
+    let payload = parse_json(resp).await?;
+    let data = data_of(&payload)?;
+    let access_token = data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StorageError::Auth("115 授权成功但未返回 access_token".into()))?;
+    let refresh_token = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": data.get("expires_in").cloned().unwrap_or(Value::Null),
+        "auth_mode": "web",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

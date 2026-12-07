@@ -44,6 +44,12 @@
     button:hover { background: #f9fafb; }
     .hint { margin: 12px 2px 0; color: #667085; font-size: 12px; }
     .danger { color: #b42318; }
+    body.embed { background: #fff; }
+    body.embed .wrap { max-width: none; padding: 0; }
+    body.embed .head, body.embed .hint { display: none; }
+    body.embed .card { border: 0; border-radius: 0; box-shadow: none; }
+    body.embed iframe { height: 440px; }
+    body.embed .bar { padding: 8px 12px; }
     @media (max-width: 560px) {
       .wrap { padding: 12px; }
       iframe { height: 600px; }
@@ -73,6 +79,8 @@
   <script>
     (function () {
       var state = new URLSearchParams(location.search).get('state') || '';
+      var embedded = new URLSearchParams(location.search).get('embed') === '1';
+      if (embedded) document.body.classList.add('embed');
       var frame = document.getElementById('login-frame');
       var statusEl = document.getElementById('status');
       var reload = document.getElementById('reload');
@@ -136,11 +144,15 @@
         }
         completed = true;
         setStatus('已获取登录凭证，正在写回 FluxDrive…');
+        var message = { action: 'fluxdrive-auth-token', state: state, token: token };
         try {
-          // 官方登录页有时会在 postMessage 后立刻跳转；先把令牌交给管理页，
-          // 即使当前窗口被导航也能继续完成回写。
-          if (window.opener) {
-            window.opener.postMessage({ action: 'fluxdrive-auth-token', state: state, token: token }, location.origin);
+          // 登录页有时会在 postMessage 后立刻跳转；先把令牌交给管理页，
+          // 即使当前 iframe 被导航或 fetch 被中断也能继续完成回写。
+          if (window.opener && window.opener !== window) {
+            window.opener.postMessage(message, location.origin);
+          }
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(message, location.origin);
           }
         } catch (_) {}
         try {
@@ -156,13 +168,10 @@
           if (!resp.ok) {
             throw new Error((body && body.error && body.error.message) || ('HTTP ' + resp.status));
           }
-          setStatus('授权成功，窗口即将关闭。', 'ok');
-          try {
-            if (window.opener) {
-              window.opener.postMessage({ action: 'fluxdrive-auth-complete', state: state }, location.origin);
-            }
-          } catch (_) {}
-          setTimeout(function () { window.close(); }, 1000);
+          setStatus(embedded ? '授权成功，正在返回 FluxDrive…' : '授权成功，窗口即将关闭。', 'ok');
+          if (!embedded && window.opener) {
+            setTimeout(function () { window.close(); }, 1000);
+          }
         } catch (err) {
           completed = false;
           setStatus('写回失败：' + (err && err.message ? err.message : err), 'err');

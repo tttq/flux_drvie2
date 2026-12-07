@@ -240,12 +240,12 @@
       });
       if (!(info.fields || []).length) fieldsBox.appendChild(h('div', { class: 'topcoat-empty', text: '该类型无需额外配置' }));
       if (currentProvider === 'pan115') {
-        const qrButton = h('button', { class: 'topcoat-button', type: 'button', text: '扫码授权登录' });
+        const authButton = h('button', { class: 'topcoat-button--cta', type: 'button', text: '账号/短信登录' });
+        authButton.addEventListener('click', startWebAuth);
+        const qrButton = h('button', { class: 'topcoat-button', type: 'button', text: '使用 115 App 扫码' });
         qrButton.addEventListener('click', startPan115Auth);
-        authBox.appendChild(h('div', { class: 'flex' },
-          qrButton,
-          h('span', { class: 'topcoat-hint', text: '使用 115 App 扫码，授权成功后自动回写登录凭证，无需填写 AppID。' })
-        ));
+        authBox.appendChild(h('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap' }, authButton, qrButton));
+        authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '账号/短信登录使用 115 官方授权页；扫码使用 115 App 确认。两种方式都会自动回写凭证，无需填写 AppID。' }));
       }
       if (currentProvider === 'aliyundrive_open' || currentProvider === 'baidupan') {
         const authButton = h('button', { class: 'topcoat-button--cta', type: 'button', text: '授权登录' });
@@ -253,8 +253,8 @@
         authBox.appendChild(h('div', { class: 'flex' },
           authButton,
           h('span', { class: 'topcoat-hint', text: currentProvider === 'aliyundrive_open'
-            ? '点击后在弹窗中使用扫码、短信验证码或账号密码登录，凭证会自动写回。无需登记开放平台应用。'
-            : '点击后弹出百度官方设备授权页，输入验证码并确认，凭证会自动写回。无需登记开放平台应用。' })
+            ? '点击后在应用内官方登录页使用扫码、短信验证码或账号密码登录，凭证会自动写回。无需登记开放平台应用。'
+            : '扫码，或在下方百度官方页面用账号密码/短信验证码登录；凭证会自动写回。无需登记开放平台应用。' })
         ));
         if (currentProvider === 'aliyundrive_open') {
           authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '登录在阿里云盘官方页面完成（扫码/短信/账号密码均可）；令牌刷新由 OpenList 社区在线 API 协助，可用 FLUXDRIVE_ALIYUN_TOKEN_PROXY 替换为自建服务。' }));
@@ -374,8 +374,15 @@
     }
 
     async function startWebAuth() {
-      // 必须在用户点击的同步调用栈里先开窗口，await 之后浏览器会拦截。
-      const popup = window.open('about:blank', 'fluxdrive-auth', 'width=920,height=760');
+      const external = currentProvider === 'pan115';
+      // 115 官方授权页会做 frame-busting，无法嵌入 iframe；在用户点击栈里先开窗口。
+      const popup = external ? window.open('about:blank', 'fluxdrive-auth-115', 'width=980,height=820') : null;
+      if (popup) {
+        try {
+          popup.document.title = '115 授权';
+          popup.document.body.innerHTML = '<p style="font:14px/1.6 sans-serif;padding:24px;color:#475467">正在打开 115 官方授权页…</p>';
+        } catch (_) {}
+      }
       let start;
       try {
         start = await api.post('/api/storages/oauth/start', {
@@ -387,8 +394,97 @@
         ui.toast(err.message, 'error');
         return;
       }
-      if (popup && (start.auth_url || start.web_url)) popup.location.href = start.auth_url || start.web_url;
-      else if (popup) popup.close();
+      if (external && popup && start.auth_url) popup.location.href = start.auth_url;
+
+      if (external) {
+        const status = h('div', { class: 'notice mt-8' },
+          h('span', { class: 'notice__icon', text: 'ⓘ' }),
+          h('div', null,
+            h('strong', { text: '115 官方登录窗口已打开' }),
+            h('div', { class: 'mt-8', text: '115 官方授权页禁止嵌入 iframe；请在新窗口中使用短信验证码或账号密码登录，完成后会自动回写凭证。' })
+          )
+        );
+        authBox.appendChild(status);
+        if (!popup) {
+          status.querySelector('div').textContent = '浏览器拦截了 115 登录窗口，请允许弹窗后重新点击“账号/短信登录”。';
+        }
+        let stopped = false;
+        let attempts = 0;
+        let timer = null;
+        const authChannel = (typeof BroadcastChannel === 'function') ? new BroadcastChannel('fluxdrive-auth') : null;
+        const maxAttempts = Math.max(30, Math.ceil((start.expires_in || 600) / Math.max(2, start.poll_interval || 2)));
+        function stop() {
+          stopped = true;
+          if (timer) window.clearInterval(timer);
+          timer = null;
+          if (authChannel) {
+            try { authChannel.close(); } catch (_) {}
+          }
+          if (popup && !popup.closed) {
+            try { popup.close(); } catch (_) {}
+          }
+        }
+        function onExternalAuthEvent(data) {
+          if (!data || data.state !== start.state) return;
+          if (data.action === 'fluxdrive-auth-error') {
+            status.className = 'notice notice--warning mt-8';
+            status.querySelector('div').innerHTML = '<strong>115 授权未完成</strong><div class="mt-8">' + ui.escapeHtml(data.message || '官方授权页未完成') + '</div>';
+            stop();
+            return;
+          }
+          if (data.action === 'fluxdrive-auth-complete') {
+            status.querySelector('div').textContent = '115 已返回授权码，正在换取令牌并保存…';
+          }
+        }
+        if (authChannel) authChannel.onmessage = function (event) { onExternalAuthEvent(event.data); };
+        async function tick() {
+          if (stopped) return;
+          if (!authBox.isConnected) { stop(); return; }
+          attempts += 1;
+          if (popup && popup.closed && attempts > 2) {
+            status.querySelector('div').textContent = '115 官方登录窗口已关闭；如未完成授权，请重新点击“授权登录”。';
+            stop();
+            return;
+          }
+          if (attempts > maxAttempts) {
+            status.querySelector('div').textContent = '115 授权超时，请重新点击“授权登录”。';
+            stop();
+            return;
+          }
+          try {
+            const result = await api.get('/api/storages/oauth/result?state=' + encodeURIComponent(start.state), { cacheTtl: 0 });
+            if (stopped) return;
+            if (result.status === 'ok') {
+              stop();
+              setAuthTokens(result.config_patch || result.token || {});
+              status.className = 'notice notice--success mt-8';
+              status.querySelector('div').innerHTML = '<strong>115 授权成功</strong><div class="mt-8">凭证已自动写回，可继续保存云盘。</div>';
+              ui.toast('115 网盘授权成功', 'success');
+              if (record || nameInput.value.trim()) {
+                const saved = await saveStorage(true);
+                if (saved) changed = true;
+              }
+              return;
+            }
+            if (result.status === 'error') {
+              status.querySelector('div').textContent = '115 授权失败：' + (result.message || '未知错误');
+              stop();
+            }
+          } catch (err) {
+            status.querySelector('div').textContent = '查询 115 授权结果失败：' + err.message;
+          }
+        }
+        timer = window.setInterval(tick, Math.max(2, start.poll_interval || 2) * 1000);
+        const observer = new MutationObserver(function () {
+          if (!authBox.isConnected) {
+            stop();
+            observer.disconnect();
+          }
+        });
+        observer.observe(document.body, { childList: true });
+        tick();
+        return;
+      }
 
       const status = h('div', { class: 'small mt-12', style: 'text-align:center;color:#666', text: start.message || '等待授权…' });
       const body = h('div', null,
@@ -401,15 +497,14 @@
         )
       );
 
-      if (start.flow === 'web_login') {
+      if (start.flow === 'web_login' && currentProvider !== 'pan115') {
         body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
           h('div', { class: 'small muted', text: '阿里云盘官方登录页支持以下方式' }),
           h('div', { class: 'mt-8', style: 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap' },
             h('span', { class: 'topcoat-badge', text: '扫码登录' }),
             h('span', { class: 'topcoat-badge', text: '短信验证码' }),
             h('span', { class: 'topcoat-badge', text: '账号密码' })
-          ),
-          h('div', { class: 'small muted mt-12', text: '请在弹出的官方登录窗口中完成登录，本窗口会自动检测结果。' })
+          )
         ));
       }
 
@@ -423,37 +518,63 @@
         body.appendChild(h('div', { class: 'small muted', style: 'text-align:center;margin-top:2px', text: '请使用对应网盘 App 扫码' }));
       }
       if (start.qr_image_url) {
+        body.appendChild(h('div', { class: 'small muted mt-12', style: 'text-align:center', text: '扫码授权' }));
         body.appendChild(h('img', {
           src: start.qr_image_url,
           alt: '授权二维码',
-          style: 'width:220px;height:220px;display:block;margin:16px auto 8px;border:1px solid #e7e7e7;border-radius:12px;background:#fff'
+          style: 'width:220px;height:220px;display:block;margin:8px auto;border:1px solid #e7e7e7;border-radius:12px;background:#fff'
         }));
       }
       if (start.user_code) {
-        body.appendChild(h('div', { class: 'small muted mt-12', style: 'text-align:center', text: '在打开的官方页面输入验证码' }));
+        body.appendChild(h('div', { class: 'small muted mt-12', style: 'text-align:center', text: '设备授权码' }));
         body.appendChild(h('div', {
           class: 'mono',
-          style: 'text-align:center;font-size:28px;letter-spacing:6px;font-weight:700;margin:8px 0 12px;color:#1f2937',
+          style: 'text-align:center;font-size:24px;letter-spacing:5px;font-weight:700;margin:6px 0 10px;color:#1f2937',
           text: start.user_code
         }));
       }
-      if (start.auth_url || start.web_url) {
+      if (start.auth_url && !external) {
+        const frame = h('iframe', {
+          src: start.auth_url,
+          title: currentProvider === 'baidupan' ? '百度网盘官方授权' : '阿里云盘官方登录',
+          allow: 'clipboard-read; clipboard-write',
+          sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-storage-access-by-user-activation',
+          style: 'display:block;width:100%;height:' + (start.flow === 'web_login' ? '500px' : '620px') + ';border:0;background:#fff'
+        });
+        body.appendChild(h('div', { class: 'auth-embed', style: 'margin-top:12px;border:1px solid #e7e7e7;border-radius:10px;overflow:hidden;background:#fff' }, frame));
+        body.appendChild(h('div', { class: 'small muted mt-8', style: 'text-align:center', text: start.flow === 'web_login'
+          ? (currentProvider === 'pan115'
+            ? '在下方 115 官方页面使用短信验证码或账号密码登录，完成后本窗口会自动关闭。'
+            : '在下方官方页面选择扫码、短信验证码或账号密码登录，完成后本窗口会自动关闭。')
+          : '也可以在上方官方页面使用百度账号密码或短信验证码登录。' }));
+      } else if (external && start.auth_url) {
+        body.appendChild(h('div', { class: 'notice notice--warning mt-12' },
+          h('span', { class: 'notice__icon', text: '!' }),
+          h('div', { text: '115 官方授权页禁止嵌入 iframe，已为你打开官方登录窗口；窗口内可用短信验证码或账号密码登录，完成后会自动关闭。' })
+        ));
         body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
-          h('a', {
-            href: start.auth_url || start.web_url,
-            target: '_blank',
-            rel: 'noopener',
-            text: popup ? '没有看到弹窗？点此重新打开登录窗口' : '打开官方登录窗口'
+          h('button', {
+            class: 'topcoat-button',
+            type: 'button',
+            text: '重新打开 115 官方登录窗口',
+            onclick: function () { window.open(start.auth_url, 'fluxdrive-auth-115', 'width=980,height=820'); }
           })
+        ));
+      } else if (start.web_url) {
+        body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
+          h('a', { href: start.web_url, target: '_blank', rel: 'noopener', text: '打开官方授权页面' })
         ));
       }
       body.appendChild(status);
 
       const dialog = ui.modal({
         title: currentProvider === 'baidupan'
-          ? '百度网盘设备授权'
-          : (start.flow === 'web_login' ? '阿里云盘官方登录' : '阿里云盘扫码授权'),
+          ? '百度网盘官方授权'
+          : currentProvider === 'pan115'
+            ? '115 网盘官方授权'
+            : (start.flow === 'web_login' ? '阿里云盘官方登录' : '阿里云盘扫码授权'),
         body: body,
+        wide: true,
         actions: [{ label: '取消' }]
       });
       let stopped = false;
@@ -465,6 +586,9 @@
         stopped = true;
         if (timer) window.clearInterval(timer);
         timer = null;
+        if (popup && !popup.closed) {
+          try { popup.close(); } catch (_) {}
+        }
         if (authMessageHandler) {
           window.removeEventListener('message', authMessageHandler);
           authMessageHandler = null;
@@ -473,7 +597,14 @@
       async function onAuthMessage(event) {
         if (event.origin !== window.location.origin) return;
         const data = event.data || {};
-        if (data.action !== 'fluxdrive-auth-token' || data.state !== start.state || !data.token) return;
+        if (data.state !== start.state) return;
+        if (data.action === 'fluxdrive-auth-error') {
+          status.textContent = '授权失败：' + (data.message || '官方授权页未完成');
+          status.style.color = '#ee1111';
+          stop();
+          return;
+        }
+        if (data.action !== 'fluxdrive-auth-token' || !data.token) return;
         try {
           await api.post('/api/storages/oauth/complete', { state: start.state, token: data.token });
         } catch (_) {
@@ -529,8 +660,10 @@
             status.style.color = '#007a00';
           } else {
             status.textContent = currentProvider === 'baidupan'
-              ? '等待你在官方页面完成授权…'
-              : (start.flow === 'web_login' ? '等待你在官方登录页完成登录…' : '等待扫码…');
+              ? '等待你在百度官方页面完成授权…'
+              : currentProvider === 'pan115'
+                ? '等待你在 115 官方授权页完成登录…'
+                : (start.flow === 'web_login' ? '等待你在官方登录页完成登录…' : '等待扫码…');
           }
         } catch (err) {
           status.textContent = '查询授权结果失败：' + err.message;
@@ -539,7 +672,6 @@
       const observer = new MutationObserver(function () {
         if (!document.body.contains(dialog.backdrop)) {
           stop();
-          if (popup && !popup.closed) popup.close();
           observer.disconnect();
         }
       });

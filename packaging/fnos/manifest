@@ -1,5 +1,5 @@
 appname               = fluxdrive
-version               = 0.1.4
+version               = 0.1.5
 display_name          = FluxDrive
 desc                  = 多云盘聚合文件系统：WebDAV、管理后台与跨云复制。
 platform              = x86

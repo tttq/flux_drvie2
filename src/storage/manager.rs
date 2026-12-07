@@ -792,7 +792,7 @@ impl StorageManager {
             ProviderInfo {
                 id: "pan115",
                 label: "115 网盘",
-                description: "设备码扫码授权，内置公开 AppID，无需填写开放平台应用参数",
+                description: "官方授权页登录，支持短信验证码/账号密码，无需填写开放平台应用参数",
                 fields: vec![text(
                     "root_id",
                     "根目录 ID（可选）",

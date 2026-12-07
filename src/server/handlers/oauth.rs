@@ -2,16 +2,18 @@
 //!
 //! - 阿里云盘：内嵌官方登录页（扫码、短信、账号密码三种方式都可用），
 //!   登录页通过 postMessage 回传令牌；也保留二维码接口作为兜底；
-//! - 百度网盘：官方设备码授权，用户打开官方页面输入验证码；
-//! - 115 网盘：仍走已有的设备码 + PKCE 扫码流程（见 `storage::pan115_auth`）。
+//! - 百度网盘：官方设备授权页（可扫码，也可在官方页用账号密码/短信）；
+//! - 115 网盘：官方 OAuth 授权页（短信/账号密码），回调页用授权码换 token；
+//!   115 页面会做 frame-busting，因此只能放在独立窗口而不是 iframe。
 //!
 //! 所有临时会话只保存在内存，重启后需要重新授权；授权成功后凭证会
 //! 自动写回已有云盘，或返回给前端随新云盘一起保存。
 
 use crate::server::middleware::{ok, ApiResult, AuthUser};
 use crate::server::ServerState;
-use crate::storage::builtin_apps;
+use crate::storage::{builtin_apps, pan115_auth};
 use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap};
 use axum::Json;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -46,6 +48,11 @@ enum AuthFlow {
         interval: u64,
         expires_at: Instant,
         last_poll: Instant,
+    },
+    /// 115 官方 OAuth 授权页：账号密码/短信验证码登录后回跳本地 callback。
+    Pan115Web {
+        verifier: String,
+        redirect_uri: String,
     },
 }
 
@@ -86,10 +93,17 @@ pub struct CompleteInput {
     pub token: Value,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct Complete115Input {
+    pub state: String,
+    pub code: String,
+}
+
 fn normalize_provider(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
         "aliyundrive_open" | "aliyundrive" | "aliyun" | "ali" => Some("aliyundrive_open"),
         "baidupan" | "baidu" | "baidupan_open" => Some("baidupan"),
+        "pan115" | "115" | "115pan" | "115drive" => Some("pan115"),
         _ => None,
     }
 }
@@ -112,6 +126,7 @@ fn user_agent() -> String {
 pub async fn start(
     State(state): State<ServerState>,
     _auth: AuthUser,
+    headers: HeaderMap,
     Json(input): Json<StartInput>,
 ) -> ApiResult<Value> {
     let provider = normalize_provider(&input.provider).ok_or_else(|| {
@@ -152,7 +167,11 @@ pub async fn start(
             .into());
         }
     } else {
-        start_baidu(&state, &session_id).await?
+        if provider == "pan115" {
+            start_115_web(&state, &session_id, &headers)
+        } else {
+            start_baidu(&state, &session_id).await?
+        }
     };
 
     let now = Instant::now();
@@ -185,12 +204,60 @@ fn start_aliyun_web(session_id: &str) -> (AuthFlow, Value) {
         AuthFlow::AliyunWeb,
         json!({
             "flow": "web_login",
-            "auth_url": format!("/auth/aliyun.html?state={session_id}"),
+            "auth_url": format!("/auth/aliyun.html?state={session_id}&embed=1"),
             "web_url": ALIYUN_WEB_LOGIN,
             "expires_in": 600,
             "poll_interval": 2,
             "login_methods": ["qrcode", "sms", "password"],
-            "message": "请在弹窗中使用扫码、短信验证码或账号密码登录",
+            "message": "请在官方登录页使用扫码、短信验证码或账号密码登录",
+        }),
+    )
+}
+
+fn start_115_web(state: &ServerState, session_id: &str, headers: &HeaderMap) -> (AuthFlow, Value) {
+    let origin = state
+        .cfg
+        .server
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_end_matches('/').to_string())
+        .or_else(|| {
+            headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.trim_end_matches('/').to_string())
+        })
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.cfg.server.port));
+    let redirect_uri = format!("{origin}/auth/115-callback.html");
+    let pkce = pan115_auth::generate_pkce();
+    let mut auth_url = url::Url::parse("https://qrcodeapi.115.com/open/authorize")
+        .expect("115 authorize URL is static");
+    auth_url
+        .query_pairs_mut()
+        .append_pair("client_id", &builtin_apps::pan115_device_app_id())
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("state", session_id)
+        .append_pair("code_challenge", &pkce.challenge)
+        .append_pair("code_challenge_method", "sha256");
+    (
+        AuthFlow::Pan115Web {
+            verifier: pkce.verifier,
+            redirect_uri,
+        },
+        json!({
+            "flow": "web_login",
+            "auth_url": auth_url.to_string(),
+            "web_url": auth_url.to_string(),
+            "presentation": "popup",
+            "expires_in": 600,
+            "poll_interval": 2,
+            "login_methods": ["qrcode", "sms", "password"],
+            "message": "请在 115 官方授权页使用短信验证码或账号密码登录；扫码请使用 115 App",
         }),
     )
 }
@@ -218,6 +285,79 @@ pub async fn complete(
             crate::utils::error::FluxError::NotFound("授权会话已过期，请重新发起".into()).into(),
         );
     }
+    item.status = "ok".into();
+    item.result = Some(token);
+    item.error = None;
+    ok(json!({ "status": "ok" }))
+}
+
+/// 115 官方授权页回跳后，用一次性 code + 服务端保存的 PKCE verifier 换 token。
+pub async fn complete_115(
+    State(state): State<ServerState>,
+    _auth: AuthUser,
+    Json(input): Json<Complete115Input>,
+) -> ApiResult<Value> {
+    let (verifier, redirect_uri) = {
+        let pending = state.oauth_pending.lock().expect("oauth pending poisoned");
+        let Some(item) = pending.get(&input.state) else {
+            return Err(
+                crate::utils::error::FluxError::NotFound("授权会话不存在或已过期".into()).into(),
+            );
+        };
+        if item.provider != "pan115" {
+            return Err(crate::utils::error::FluxError::Invalid(
+                "该授权会话不是 115 网盘类型".into(),
+            )
+            .into());
+        }
+        if item.created_at.elapsed() > Duration::from_secs(15 * 60) {
+            return Err(crate::utils::error::FluxError::NotFound(
+                "授权会话已过期，请重新发起".into(),
+            )
+            .into());
+        }
+        match &item.flow {
+            AuthFlow::Pan115Web {
+                verifier,
+                redirect_uri,
+            } => (verifier.clone(), redirect_uri.clone()),
+            _ => {
+                return Err(crate::utils::error::FluxError::Invalid(
+                    "该授权会话不是 115 网页授权流程".into(),
+                )
+                .into())
+            }
+        }
+    };
+
+    let token = match pan115_auth::exchange_code(
+        state.storages.http(),
+        &builtin_apps::pan115_device_app_id(),
+        &input.code,
+        &verifier,
+        &redirect_uri,
+    )
+    .await
+    {
+        Ok(token) => token,
+        Err(err) => {
+            let message = format!("115 授权失败: {err}");
+            if let Ok(mut pending) = state.oauth_pending.lock() {
+                if let Some(item) = pending.get_mut(&input.state) {
+                    item.status = "error".into();
+                    item.error = Some(message.clone());
+                }
+            }
+            return Err(crate::utils::error::FluxError::Internal(message).into());
+        }
+    };
+
+    let mut pending = state.oauth_pending.lock().expect("oauth pending poisoned");
+    let Some(item) = pending.get_mut(&input.state) else {
+        return Err(
+            crate::utils::error::FluxError::NotFound("授权会话不存在或已过期".into()).into(),
+        );
+    };
     item.status = "ok".into();
     item.result = Some(token);
     item.error = None;
@@ -395,6 +535,16 @@ async fn start_baidu(
         .unwrap_or(5)
         .clamp(2, 30);
 
+    let login_url = {
+        let mut url = url::Url::parse(&verification_url).map_err(|err| {
+            crate::utils::error::FluxError::Internal(format!("百度授权页地址无效: {err}"))
+        })?;
+        if !user_code.is_empty() {
+            url.query_pairs_mut().append_pair("code", &user_code);
+        }
+        url.to_string()
+    };
+
     Ok((
         AuthFlow::BaiduDevice {
             device_code,
@@ -405,11 +555,13 @@ async fn start_baidu(
         json!({
             "flow": "device_code",
             "verification_url": verification_url,
+            "auth_url": login_url,
             "user_code": user_code,
             "qr_image_url": qr_image_url,
+            "login_methods": ["qrcode", "sms", "password"],
             "expires_in": expires_in,
             "poll_interval": interval,
-            "message": "请打开百度授权页面并输入验证码，完成后回到此窗口",
+            "message": "可扫码，或在下方官方页面用短信验证码/账号密码登录",
         }),
     ))
 }
@@ -523,15 +675,62 @@ pub async fn result(
         }
     }
 
-    {
+    // 官方登录页可能在本次 poll 进行期间通过 `/oauth/complete` 写入了结果。
+    // 这时不能被上面仍然为 waiting 的 poll 结果覆盖，否则主界面会一直等待。
+    let completed = {
         let mut pending = state.oauth_pending.lock().expect("oauth pending poisoned");
-        if let Some(item) = pending.get_mut(&query.state) {
-            item.polling = false;
+        let Some(item) = pending.get_mut(&query.state) else {
+            return Err(
+                crate::utils::error::FluxError::NotFound("授权会话不存在或已过期".into()).into(),
+            );
+        };
+        item.polling = false;
+        if item.result.is_some() {
+            Some((item.result.clone().unwrap(), item.applied))
+        } else {
             item.status = next_status.clone();
             item.result = token.clone();
             item.error = error.clone();
             item.applied = saved;
+            None
         }
+    };
+
+    if let Some((value, already_saved)) = completed {
+        let mut saved = already_saved;
+        let mut save_error = None;
+        if !saved {
+            if let Some(storage_id) = snapshot.2.as_deref() {
+                let patch = credential_patch(&snapshot.0, &value);
+                match state
+                    .storages
+                    .apply_credentials(&state.db, storage_id, patch)
+                    .await
+                {
+                    Ok(_) => {
+                        saved = true;
+                        mark_applied(&state, &query.state);
+                    }
+                    Err(err) => {
+                        save_error = Some(format!("授权成功，但保存凭证失败: {err}"));
+                    }
+                }
+            }
+        }
+        if let Some(message) = save_error {
+            return ok(json!({
+                "status": "error",
+                "message": message,
+                "token": value,
+                "config_patch": credential_patch(&snapshot.0, &value),
+            }));
+        }
+        return ok(json!({
+            "status": "ok",
+            "token": value,
+            "saved": saved,
+            "config_patch": credential_patch(&snapshot.0, &value),
+        }));
     }
 
     if let Some(message) = save_error {
@@ -588,6 +787,7 @@ async fn poll_flow(
         ("aliyundrive_open", AuthFlow::AliyunWeb) => Ok(PollOutcome::Pending("waiting".into())),
         ("aliyundrive_open", AuthFlow::AliyunQr { t, ck, .. }) => poll_aliyun(state, *t, ck).await,
         ("baidupan", AuthFlow::BaiduDevice { .. }) => poll_baidu(state, flow).await,
+        ("pan115", AuthFlow::Pan115Web { .. }) => Ok(PollOutcome::Pending("waiting".into())),
         _ => Err("授权会话类型不匹配，请重新发起".into()),
     }
 }
@@ -993,7 +1193,7 @@ fn credential_patch(provider: &str, token: &Value) -> Value {
         })
     } else {
         json!({
-            "auth_mode": "device",
+            "auth_mode": token.get("auth_mode").and_then(Value::as_str).unwrap_or("device"),
             "refresh_token": token.get("refresh_token").cloned().unwrap_or(Value::Null),
             "access_token": token.get("access_token").cloned().unwrap_or(Value::Null),
             "expires_in": token.get("expires_in").cloned().unwrap_or(Value::Null),
@@ -1016,7 +1216,19 @@ mod tests {
     fn normalize_provider_accepts_aliases() {
         assert_eq!(normalize_provider("aliyun"), Some("aliyundrive_open"));
         assert_eq!(normalize_provider("baidu"), Some("baidupan"));
-        assert_eq!(normalize_provider("pan115"), None);
+        assert_eq!(normalize_provider("115"), Some("pan115"));
+        assert_eq!(normalize_provider("115pan"), Some("pan115"));
+        assert_eq!(normalize_provider("unknown"), None);
+    }
+
+    #[test]
+    fn credential_patch_keeps_115_auth_mode() {
+        let patch = credential_patch(
+            "pan115",
+            &json!({"access_token": "a", "refresh_token": "r", "auth_mode": "web"}),
+        );
+        assert_eq!(patch["auth_mode"], "web");
+        assert_eq!(patch["refresh_token"], "r");
     }
 
     #[test]

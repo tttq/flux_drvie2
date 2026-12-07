@@ -896,7 +896,7 @@ async fn concurrent_read(
 
 ### 8.2 115 网盘
 
-- 授权：设备码扫码授权，内置公开 AppID；点击“扫码授权登录”后用 115 App 扫码确认，Access Token / Refresh Token 自动写回，用户无需填写 AppID
+- 授权：官方 OAuth 授权页登录，支持短信验证码/账号密码（115 官方页禁止 iframe 嵌入，会打开一个官方登录窗口）；也可在应用内用 115 App 扫码。Access Token / Refresh Token 自动写回，用户无需填写 AppID
 - 凭证：刷新产生的新 Token 会加密回写数据库，重启后无需重新扫码
 - 核心能力：官方开放 API，支持完整文件操作与大文件分片上传
 - 适配要点：下载链接有效期短，需按需实时获取；网页版 Cookie 模式未启用，避免 Cookie 泄露与 webapi 风控
@@ -1022,7 +1022,7 @@ encrypt_enabled = true
 [[storages]]
 type = "pan115"
 name = "我的115网盘"
-# 推荐在 Web 界面点击“扫码授权登录”，令牌自动写入
+# 推荐在 Web 界面点击“授权登录”，令牌自动写入
 access_token = "your_access_token"
 refresh_token = "your_refresh_token"
 mount_path = "/pan115"
@@ -1052,7 +1052,7 @@ encrypt_enabled = true
 - 目录预加载默认 10 层（1-64 可配置），超过深度按需加载。
 - 文件名与内容加密默认开启；首次启动自动生成随机 `security.encrypt_password`，保存到数据库与 `data_dir/security.encrypt_password`（Unix 0600）。关闭加密只影响后续写入/新挂载，已有加密数据仍用原密钥读取。
 - 每个挂载路径独立保存 `root_path`（云盘内置根目录）、`cache_enabled`、`encrypt_enabled`；同一云盘可添加多条挂载记录。
-- 阿里云盘使用官方登录页（扫码/短信/账号密码），百度网盘使用官方设备码页，115 使用自带扫码登录；授权成功后凭证自动回写。后台每 5 分钟检查一次，临近到期（15 分钟内）自动续期，失败会写入 `last_error` 并在云盘列表提示。
+- 阿里云盘使用官方登录页（扫码/短信/账号密码），百度网盘使用官方设备授权页（可扫码，也可在官方页用账号密码/短信），115 使用官方 OAuth 授权页（短信/账号密码，另提供 115 App 扫码）；授权成功后凭证自动回写。后台每 5 分钟检查一次，临近到期（15 分钟内）自动续期，失败会写入 `last_error` 并在云盘列表提示。
 - 嵌入 iframe：在配置中开启 `server.iframe_embedding = true`，服务端会发送
   `Content-Security-Policy: frame-ancestors ...`，允许内部面板嵌入；默认关闭以防点击劫持。
 

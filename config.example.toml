@@ -133,7 +133,7 @@ type = "pan115"
 name = "115"
 mount_path = "/115"
 enabled = true
-# 在 Web 界面点击“扫码授权登录”，以下令牌会自动写入。
+# 在 Web 界面点击“授权登录”，以下令牌会自动写入。
 access_token = "your_115_access_token"
 refresh_token = "your_115_refresh_token"
 root_id = "0"
