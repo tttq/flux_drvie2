@@ -37,6 +37,8 @@ pub struct ServerState {
     pub tasks: Arc<TaskManager>,
     pub sessions: Arc<Mutex<HashMap<String, Session>>>,
     pub login_attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    /// 网盘官方 OAuth 登录的临时状态；只保存在内存，重启后需重新授权。
+    pub oauth_pending: handlers::oauth::OAuthPending,
     pub started_at: Instant,
     pub webdav_enabled: Arc<AtomicBool>,
     /// 当前 FUSE 挂载点（仅 Unix 平台会写入）。
@@ -57,20 +59,13 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     }
     let cfg = Arc::new(cfg);
     tokio::fs::create_dir_all(cfg.data_dir()).await?;
-    tokio::fs::create_dir_all(cfg.temp_dir()).await?;
-
-    // 默认挂载点必须在启动时就存在，否则 FUSE/管理后台展示的路径都是空壳。
-    // 创建失败不阻断 WebDAV 和管理后台，但要在日志中明确提示用户改路径或补权限。
-    let mount_path = std::path::PathBuf::from(&cfg.mount.path);
-    if !mount_path.as_os_str().is_empty() {
-        match tokio::fs::create_dir_all(&mount_path).await {
-            Ok(()) => tracing::info!("挂载点: {}", mount_path.display()),
-            Err(err) => tracing::warn!(
-                "无法创建默认挂载点 {}: {err}；请手动创建，或在 [mount].path 中改为可写目录",
-                mount_path.display()
-            ),
-        }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(cfg.data_dir(), std::fs::Permissions::from_mode(0o700))
+            .await;
     }
+    tokio::fs::create_dir_all(cfg.temp_dir()).await?;
 
     let db = Db::open(&cfg.db_path()).await?;
     db.migrate().await?;
@@ -103,6 +98,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         tasks,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        oauth_pending: Arc::new(Mutex::new(HashMap::new())),
         started_at: Instant::now(),
         webdav_enabled,
         fuse_mount: Arc::new(Mutex::new(None)),
@@ -114,11 +110,29 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     if let Err(err) = handlers::setting::apply_runtime(&state, &runtime_settings).await {
         tracing::warn!("恢复运行时设置失败，将继续使用配置文件默认值: {err}");
     }
+    if handlers::setting::mount_configured_from(&runtime_settings) {
+        let path = handlers::setting::mount_path_from(&runtime_settings, &state);
+        match tokio::fs::create_dir_all(&path).await {
+            Ok(()) => tracing::info!("默认挂载点: {path}"),
+            Err(err) => {
+                tracing::warn!("无法创建默认挂载点 {path}: {err}；请登录管理后台修改为可写目录")
+            }
+        }
+    } else {
+        tracing::warn!("默认挂载点尚未配置，登录管理后台后将自动进入配置流程");
+    }
 
     if cfg.mount.auto_mount {
-        if fuse_supported() {
+        let configured = handlers::setting::mount_configured_from(&runtime_settings);
+        let mount_path = handlers::setting::mount_path_from(&runtime_settings, &state);
+        if !configured {
+            tracing::warn!("默认挂载点尚未配置，已跳过 FUSE 自动挂载；请登录管理后台完成配置");
+        } else if fuse_supported() {
             let vfs = state.vfs.clone();
-            let path = std::path::PathBuf::from(&cfg.mount.path);
+            let path = std::path::PathBuf::from(&mount_path);
+            if let Err(err) = tokio::fs::create_dir_all(&path).await {
+                tracing::warn!("无法创建 FUSE 挂载点 {}: {err}", path.display());
+            }
             let options = FuseOptions::from(&cfg.mount);
             let active = state.fuse_mount.clone();
             *active.lock().expect("fuse mount poisoned") = Some(path.clone());
@@ -131,7 +145,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         } else {
             tracing::warn!(
                 "当前平台不支持 FUSE，已跳过自动挂载 {}（可使用 WebDAV）",
-                cfg.mount.path
+                mount_path
             );
         }
     }
@@ -141,7 +155,7 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
         let storages = state.storages.clone();
         let db = state.db.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30 * 60));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -262,12 +276,17 @@ async fn seed_config_storages(db: &Db, storages: &StorageManager, cfg: &AppConfi
                 continue;
             }
         };
+        let root_path = item.root_path();
+        let encrypt_enabled = item.encrypt_enabled(cfg.security.enabled);
         match storages
             .add(
                 db,
                 &item.name,
                 &item.provider,
                 &mount_path,
+                &root_path,
+                item.cache_enabled,
+                encrypt_enabled,
                 config,
                 item.enabled,
             )

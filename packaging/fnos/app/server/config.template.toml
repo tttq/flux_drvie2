@@ -16,14 +16,23 @@ username = "admin"
 password = "admin"
 
 [webdav]
-enable = true
+# 默认关闭；首次登录后可在“设置 → WebDAV”开启，开关状态持久化
+enable = false
 path = "/dav"
 
 [mount]
-# 默认挂载点放在应用可写的数据目录下，安装时自动创建
+# 推荐默认挂载点；首次登录会自动引导确认并写入数据库，未确认前不会自动创建
 path = "__DATA_DIR__/CloudNAS"
 # fnOS 包用户通常没有 /dev/fuse 权限，默认不自动挂载
 auto_mount = false
+
+[cache]
+# 目录预加载默认 10 层，可按需在设置页调整到 1-64 层
+preload_depth = 10
+
+[security]
+# 默认开启文件名/内容加密；首次启动自动生成随机密钥并保存到数据目录
+enabled = true
 
 [logging]
 level = "info"

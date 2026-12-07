@@ -20,7 +20,10 @@
     page: null,
     instance: null,
     sseState: 'offline',
-    eventSource: null
+    eventSource: null,
+    setupStatus: null,
+    setupPromise: null,
+    version: ''
   };
 
   window.Flux = {
@@ -39,8 +42,7 @@
     });
     api.get('/api/auth/me', { cacheTtl: 0 }).then(function (user) {
       state.user = user;
-      renderShell();
-      route();
+      enterApp();
     }).catch(function () {
       showLogin();
     });
@@ -74,8 +76,7 @@
         .then(function (data) {
           api.setToken(data.token);
           state.user = { username: data.username, role: 'admin' };
-          renderShell();
-          route();
+          enterApp();
           ui.toast('欢迎回来，' + data.username, 'success');
         })
         .catch(function (err) {
@@ -98,6 +99,141 @@
     app.appendChild(h('div', { class: 'login-screen' }, card));
     setTimeout(function () { username.focus(); }, 60);
   }
+
+  function enterApp() {
+    renderShell();
+    route();
+    loadSetupStatus(true);
+    api.get('/api/settings/system', { cacheTtl: 60000 }).then(function (system) {
+      if (!system || !system.version) return;
+      state.version = system.version;
+      const el = document.getElementById('footerVersion');
+      if (el) el.textContent = 'FluxDrive v' + system.version;
+    }).catch(function () { /* 版本号只用于展示，失败可忽略 */ });
+  }
+
+  function loadSetupStatus(autoOpen) {
+    return api.get('/api/setup/status', { cacheTtl: 0 }).then(function (status) {
+      state.setupStatus = status;
+      if (!status.mount_configured && autoOpen) showMountSetup(status);
+      return status;
+    }).catch(function (err) {
+      console.warn('读取初始化状态失败', err);
+      return null;
+    });
+  }
+
+  function showMountSetup(status, options) {
+    options = options || {};
+    if (state.setupPromise) return state.setupPromise;
+    status = status || state.setupStatus || {};
+    const pathInput = h('input', {
+      class: 'topcoat-text-input',
+      id: 'setupMountPath',
+      value: status.mount_configured
+        ? (status.mount_path || status.suggested_mount_path || '')
+        : (status.suggested_mount_path || status.mount_path || ''),
+      placeholder: '例如 /CloudNAS 或 D:\\CloudNAS'
+    });
+    const error = h('div', { class: 'topcoat-error mt-8' });
+    const fuseNote = status.fuse_supported
+      ? h('div', { class: 'topcoat-hint', text: 'FUSE 支持：提交后会创建目录并保存为默认挂载点；之后 FUSE 挂载默认使用该路径。' })
+      : h('div', { class: 'notice notice--warning mt-12' },
+          h('span', { class: 'notice__icon', text: '!' }),
+          h('div', null,
+            h('strong', { text: '当前平台不支持 FUSE。' }),
+            h('span', { text: '仍可先保存默认挂载点用于统一配置；Windows 请通过 WebDAV 访问文件。' })
+          )
+        );
+    const body = h('div', null,
+      h('div', { class: 'notice' },
+        h('span', { class: 'notice__icon', text: 'ⓘ' }),
+        h('div', null,
+          h('strong', { text: '首次使用需要配置默认挂载点。' }),
+          h('div', { class: 'mt-8', text: '该路径是操作系统上的 FUSE 挂载目录；网盘会以“网盘名称拼音”为主文件夹出现在这个目录下，重名时自动追加 -2、-3。' })
+        )
+      ),
+      h('div', { class: 'topcoat-field mt-16' },
+        h('label', { text: '默认挂载点（绝对路径）' }),
+        pathInput,
+        h('div', { class: 'topcoat-hint', text: '保存后会持久化到数据库，后续启动直接复用；不需要重复配置。' })
+      ),
+      fuseNote,
+      error
+    );
+    let dialog = null;
+    let settled = false;
+    state.setupPromise = new Promise(function (resolve) {
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        state.setupPromise = null;
+        resolve(value);
+      }
+      dialog = ui.modal({
+        title: '配置默认挂载点',
+        body: body,
+        actions: [
+          { label: '稍后配置', onClick: function () { dialog.close(); finish(false); } },
+          {
+            label: '保存并继续',
+            primary: true,
+            onClick: async function (ctx) {
+              const value = pathInput.value.trim();
+              error.textContent = '';
+              if (!value) {
+                error.textContent = '请填写绝对路径';
+                pathInput.focus();
+                return;
+              }
+              ctx.button.disabled = true;
+              ctx.button.textContent = '保存中…';
+              try {
+                const result = await api.post('/api/setup/mount', { path: value });
+                state.setupStatus = Object.assign({}, status, result, { mount_configured: true });
+                ui.toast('默认挂载点已保存：' + result.mount_path, 'success');
+                window.dispatchEvent(new CustomEvent('flux:mount-configured', { detail: result }));
+                dialog.close();
+                finish(true);
+                if (state.page === 'mount') route(true);
+              } catch (err) {
+                error.textContent = err.message || '保存失败';
+              } finally {
+                ctx.button.disabled = false;
+                ctx.button.textContent = '保存并继续';
+              }
+            }
+          }
+        ]
+      });
+      const observer = new MutationObserver(function () {
+        if (!document.body.contains(dialog.backdrop)) {
+          observer.disconnect();
+          finish(false);
+        }
+      });
+      observer.observe(document.body, { childList: true });
+      setTimeout(function () { pathInput.focus(); pathInput.select(); }, 80);
+    });
+    return state.setupPromise;
+  }
+
+  window.Flux.openMountSetup = function () {
+    return loadSetupStatus(false).then(function (status) {
+      if (!status) return false;
+      return showMountSetup(status);
+    });
+  };
+
+  window.Flux.ensureMountConfigured = function () {
+    if (state.setupStatus && state.setupStatus.mount_configured) return Promise.resolve(true);
+    return loadSetupStatus(false).then(function (status) {
+      if (!status) return false;
+      if (status.mount_configured) return true;
+      return showMountSetup(status);
+    });
+  };
+
 
   function renderShell() {
     const app = document.getElementById('app');
@@ -126,7 +262,7 @@
     });
     const footer = h('div', { class: 'app-sidebar__footer' },
       h('div', { id: 'sseState', text: '实时事件：连接中…' }),
-      h('div', { text: 'FluxDrive v' + '0.1.0' }),
+      h('div', { id: 'footerVersion', text: 'FluxDrive' + (state.version ? ' v' + state.version : '') }),
       h('div', { text: 'FUSE / WebDAV / REST' })
     );
     const sidebar = h('aside', { class: 'app-sidebar', id: 'sidebar' },

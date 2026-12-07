@@ -53,18 +53,31 @@
           if (disposed) return;
           const supported = !!data.fuse_supported;
           const mounted = !!data.mounted;
+          const configured = !!data.configured;
           fuseBadge.innerHTML = supported ? ui.badge(mounted ? '已挂载' : '未挂载', mounted ? 'success' : 'warning') : ui.badge('当前平台不支持', 'warning');
-          fusePath.value = data.active_mount || data.mount_point || '/CloudNAS';
+          fusePath.value = configured ? (data.mount_point || '') : '';
           fuseAllowOther.checked = !!data.allow_other;
           fuseReadOnly.checked = !!data.read_only;
-          fuseStart.disabled = !supported || mounted;
+          fuseStart.disabled = !supported || mounted || !configured;
           fuseStop.disabled = !supported || !mounted;
+          let noticeHtml = '';
+          if (!configured) {
+            noticeHtml += '<div class="notice notice--warning"><span class="notice__icon">!</span><div><strong>默认挂载点尚未配置。</strong>请先完成配置，FUSE 会自动使用该路径；' +
+              '<button class="topcoat-button topcoat-button--small" id="setupMountButton" type="button" style="margin-left:8px">立即配置</button></div></div>';
+          }
           if (!supported) {
-            notice.innerHTML = '<div class="notice notice--warning"><span class="notice__icon">!</span><div><strong>当前操作系统不支持 FUSE。</strong>Windows 请通过 WebDAV 挂载（资源管理器 → 映射网络驱动器），Linux/macOS 可使用 FUSE。</div></div>';
+            noticeHtml += '<div class="notice notice--warning mt-8"><span class="notice__icon">!</span><div><strong>当前操作系统不支持 FUSE。</strong>Windows 请通过 WebDAV 挂载（资源管理器 → 映射网络驱动器），Linux/macOS 可使用 FUSE。</div></div>';
+          }
+          notice.innerHTML = noticeHtml;
+          const setupButton = root.querySelector('#setupMountButton');
+          if (setupButton) {
+            setupButton.addEventListener('click', function () {
+              window.Flux.openMountSetup().then(function (ok) { if (ok) load(); });
+            });
           }
           fuseInfo.innerHTML = '' +
             '<div class="toggle-row"><div><div class="toggle-row__title">当前状态</div><div class="toggle-row__desc">' + (mounted ? '已挂载到 ' + ui.escapeHtml(data.active_mount) : '未挂载') + '</div></div>' + ui.statusBadge(mounted ? 'mounted' : 'disabled') + '</div>' +
-            '<div class="toggle-row"><div><div class="toggle-row__title">默认挂载点</div><div class="toggle-row__desc mono">' + ui.escapeHtml(data.mount_point || '-') + '</div></div></div>' +
+            '<div class="toggle-row"><div><div class="toggle-row__title">默认挂载点</div><div class="toggle-row__desc mono">' + ui.escapeHtml(data.mount_point || '-') + '</div></div>' + (configured ? ui.badge('已配置', 'success') : ui.badge('未配置', 'warning')) + '</div>' +
             '<div class="toggle-row"><div><div class="toggle-row__title">自动挂载</div><div class="toggle-row__desc">' + (data.auto_mount ? '已开启' : '未开启') + '</div></div></div>' +
             '<div class="toggle-row"><div><div class="toggle-row__title">只读模式</div><div class="toggle-row__desc">' + (data.read_only ? '是' : '否') + '</div></div></div>';
           if (webdav) {
@@ -88,7 +101,8 @@
           mountRows.innerHTML = storages.length ? storages.map(function (item) {
             return '<tr><td><strong>' + ui.escapeHtml(item.name) + '</strong></td>' +
               '<td class="mono">' + ui.escapeHtml(item.provider) + '</td>' +
-              '<td class="mono">' + ui.escapeHtml(item.mount_path) + '</td>' +
+              '<td class="mono">' + ui.escapeHtml(item.mount_path) +
+              '<div class="small muted mt-8">根目录 ' + ui.escapeHtml(item.root_path || '/') + ' · 缓存 ' + (item.cache_enabled ? '开' : '关') + ' · 加密 ' + (item.encrypt_enabled ? '开' : '关') + '</div></td>' +
               '<td>' + ui.statusBadge(item.status) + '</td>' +
               '<td class="small">' + (item.last_error ? '<span class="topcoat-error">' + ui.escapeHtml(item.last_error) + '</span>' : '<span class="muted">-</span>') + '</td></tr>';
           }).join('') : '<tr><td colspan="5" class="topcoat-empty">还没有云盘挂载点</td></tr>';
@@ -98,10 +112,15 @@
       }
 
       fuseStart.addEventListener('click', async function () {
+        if (window.Flux.state.setupStatus && window.Flux.state.setupStatus.mount_configured === false) {
+          const ok = await window.Flux.openMountSetup();
+          if (ok) load();
+          return;
+        }
         fuseStart.disabled = true;
         try {
           const result = await api.post('/api/mounts/fuse', {
-            path: fusePath.value.trim() || '/CloudNAS',
+            path: fusePath.value.trim() || undefined,
             allow_other: fuseAllowOther.checked,
             read_only: fuseReadOnly.checked
           });

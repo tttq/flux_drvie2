@@ -48,6 +48,12 @@ struct Inner {
     encrypted_paths: Vec<String>,
     dir_preload: AtomicBool,
     preload_depth: AtomicU32,
+    /// 单次目录同步可派发的预加载任务预算，防止深度 10 时指数级爆炸。
+    preload_budget: AtomicU32,
+    /// 全局预加载并发限制，避免每次递归都新建一套信号量造成请求风暴。
+    preload_sem: Arc<tokio::sync::Semaphore>,
+    preload_active: AtomicBool,
+    security_enabled: AtomicBool,
     sync_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     api_quota: Mutex<Option<(Quota, Instant)>>,
     temp_dir: PathBuf,
@@ -158,7 +164,8 @@ impl VfsCore {
         ));
         let events = EventBus::new(db.clone(), cfg.cache.event_retention).await?;
 
-        let crypto = if let Some(password) = &cfg.security.encrypt_password {
+        let crypto = {
+            let password = Self::load_or_create_encryption_password(&db, &cfg).await?;
             if password.trim().is_empty() {
                 None
             } else {
@@ -175,10 +182,8 @@ impl VfsCore {
                 let salt = base64::engine::general_purpose::STANDARD
                     .decode(salt_b64)
                     .map_err(|err| FluxError::Config(format!("加密盐值损坏: {err}")))?;
-                Some(Arc::new(Encryptor::new(password, &salt)?))
+                Some(Arc::new(Encryptor::new(&password, &salt)?))
             }
-        } else {
-            None
         };
 
         let vfs = Self {
@@ -201,7 +206,11 @@ impl VfsCore {
                     .map(|p| normalize_mount_path(p))
                     .collect(),
                 dir_preload: AtomicBool::new(cfg.cache.dir_preload),
-                preload_depth: AtomicU32::new(cfg.cache.preload_depth),
+                preload_depth: AtomicU32::new(cfg.cache.preload_depth.min(64)),
+                preload_budget: AtomicU32::new(2048),
+                preload_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+                preload_active: AtomicBool::new(false),
+                security_enabled: AtomicBool::new(cfg.security.enabled),
                 sync_locks: Mutex::new(HashMap::new()),
                 api_quota: Mutex::new(None),
                 temp_dir,
@@ -224,6 +233,79 @@ impl VfsCore {
 
     pub fn config(&self) -> &AppConfig {
         &self.inner.cfg
+    }
+
+    /// 首次启动自动生成随机加密密码；同时写入数据库与 0600 权限的密钥文件。
+    async fn load_or_create_encryption_password(db: &Db, cfg: &AppConfig) -> Result<String> {
+        if let Some(password) = cfg
+            .security
+            .encrypt_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(password.to_string());
+        }
+        if let Some(password) = db
+            .get_setting("security.encrypt_password")
+            .await?
+            .filter(|value| !value.trim().is_empty())
+        {
+            return Ok(password);
+        }
+        let key_path = cfg.data_dir().join("security.encrypt_password");
+        tokio::fs::create_dir_all(cfg.data_dir()).await?;
+        if let Ok(password) = tokio::fs::read_to_string(&key_path).await {
+            let password = password.trim().to_string();
+            if !password.is_empty() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tokio::fs::set_permissions(
+                        &key_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .await;
+                }
+                db.set_setting("security.encrypt_password", &password)
+                    .await?;
+                return Ok(password);
+            }
+        }
+        let mut raw = [0u8; 32];
+        use rand::RngCore;
+        rand::thread_rng().fill_bytes(&mut raw);
+        let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        db.set_setting("security.encrypt_password", &password)
+            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&key_path).await.map_err(|err| {
+            FluxError::Config(format!("无法保存加密密钥 {}: {err}", key_path.display()))
+        })?;
+        use tokio::io::AsyncWriteExt;
+        file.write_all(password.as_bytes()).await?;
+        file.flush().await?;
+        tracing::warn!(
+            "首次启动已生成随机 security.encrypt_password，并保存到 {}（权限 0600）",
+            key_path.display()
+        );
+        Ok(password)
+    }
+
+    pub fn security_enabled(&self) -> bool {
+        self.inner.security_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_security_enabled(&self, enabled: bool) {
+        self.inner
+            .security_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn db(&self) -> &Db {
@@ -286,7 +368,7 @@ impl VfsCore {
         self.inner.dir_preload.store(enabled, Ordering::Relaxed);
         self.inner
             .preload_depth
-            .store(depth.min(8), Ordering::Relaxed);
+            .store(depth.clamp(1, 64), Ordering::Relaxed);
     }
 
     async fn cleanup_stale(&self) -> Result<()> {
@@ -354,6 +436,10 @@ impl VfsCore {
         if mount_path == "/" {
             return Err(FluxError::Config("云盘挂载路径不能是根目录".into()));
         }
+        let root_id = storage
+            .root_file_id
+            .clone()
+            .unwrap_or_else(|| provider.root_id());
         let name = mount_path
             .rsplit('/')
             .next()
@@ -361,29 +447,36 @@ impl VfsCore {
             .to_string();
         let parent_path = parent_of(&mount_path);
         let parent_inode = self.inner.inodes.ensure_virtual_path(&parent_path).await?;
+        let now = now_ms();
+        let encrypted = storage.encrypt_enabled || self.is_encrypted_path(&mount_path);
         if let Some(existing) = self.inner.inodes.find_child(parent_inode, &name).await? {
             if existing.mount_id != storage.id {
                 return Err(FluxError::Conflict(format!(
                     "挂载点 {mount_path} 已被其他云盘占用"
                 )));
             }
-            if existing.file_id != provider.root_id() {
+            if existing.file_id != root_id {
                 self.inner
                     .inodes
-                    .update_file_id(existing.inode, &provider.root_id())
+                    .update_file_id(existing.inode, &root_id)
+                    .await?;
+            }
+            if existing.encrypted != encrypted {
+                self.inner
+                    .inodes
+                    .set_encrypted(existing.inode, encrypted)
                     .await?;
             }
             // 挂载点的云端内容可能已变化，标记为待刷新，首次 readdir 立即同步。
             self.inner.inodes.mark_synced(existing.inode, 0).await?;
             return Ok(Some(existing.inode));
         }
-        let now = now_ms();
         let inode = self
             .inner
             .inodes
             .insert(NewNode {
                 mount_id: storage.id.clone(),
-                file_id: provider.root_id(),
+                file_id: root_id,
                 parent_inode,
                 name: name.clone(),
                 is_dir: true,
@@ -394,7 +487,7 @@ impl VfsCore {
                 uid: self.inner.cfg.mount.default_uid,
                 gid: self.inner.cfg.mount.default_gid,
                 mode: self.inner.cfg.mount.dir_mode(),
-                encrypted: self.is_encrypted_path(&mount_path),
+                encrypted,
             })
             .await?;
         // 新建挂载点的目录内容来自云端，不能沿用“空目录刚同步”的状态。
@@ -451,6 +544,11 @@ impl VfsCore {
             return Err(FluxError::Invalid("父节点不是目录".into()));
         }
         let parent_path = self.inner.inodes.path_of(parent).await?;
+        let stale = !parent_node.is_virtual() && self.dir_stale(&parent_node);
+        if stale {
+            // 关闭缓存的挂载点每次 lookup 都回源；开启缓存时也只在 TTL 过期后刷新。
+            self.sync_dir(&parent_node).await?;
+        }
         if let Some(child) = self.inner.inodes.find_child(parent, name).await? {
             let path = self.node_path_sync(&parent_path, &child.name);
             let size = self.session_size(child.inode).await;
@@ -460,7 +558,7 @@ impl VfsCore {
             return Err(FluxError::NotFound(name.to_string()));
         }
         // 缓存未命中时刷新一次目录；网络/授权错误应如实上报，不能伪装成“文件不存在”。
-        if self.dir_stale(&parent_node) {
+        if !stale {
             self.sync_dir(&parent_node).await?;
             if let Some(child) = self.inner.inodes.find_child(parent, name).await? {
                 let path = self.node_path_sync(&parent_path, &child.name);
@@ -472,6 +570,10 @@ impl VfsCore {
     }
 
     fn dir_stale(&self, node: &NodeRecord) -> bool {
+        // 该挂载路径关闭缓存后，每次 readdir 都回源；不受全局 TTL 影响。
+        if !self.inner.storages.cache_enabled(&node.mount_id) {
+            return true;
+        }
         match node.synced_at {
             None => true,
             Some(at) => {
@@ -512,6 +614,10 @@ impl VfsCore {
 
     /// 目录增量刷新：云端与本地逐个比对，只更新变动项并补发事件。
     pub async fn sync_dir(&self, node: &NodeRecord) -> Result<usize> {
+        self.sync_dir_inner(node, true).await
+    }
+
+    async fn sync_dir_inner(&self, node: &NodeRecord, allow_preload: bool) -> Result<usize> {
         if !node.is_dir || node.is_virtual() {
             return Ok(0);
         }
@@ -533,14 +639,36 @@ impl VfsCore {
         let mut cloud: HashMap<String, FileMeta> = HashMap::new();
         let mut encrypted_names = 0usize;
         let mut decrypted_names = 0usize;
+        let parent_path = self.inner.inodes.path_of(node.inode).await?;
+        let mut child_encrypted: HashMap<String, bool> = HashMap::new();
         for mut meta in metas {
             if meta.name.is_empty() || meta.name == "." || meta.name == ".." {
                 continue;
             }
+            let mut item_encrypted = encrypted;
             if encrypted && Encryptor::is_encrypted_name(&meta.name) {
                 encrypted_names += 1;
             }
-            let Some(name) = self.display_name(&meta.name, encrypted) else {
+            let name = if encrypted {
+                self.display_name(&meta.name, true)
+            } else if Encryptor::is_encrypted_name(&meta.name) {
+                // 旧版 `security.encrypted_paths` 只标记子路径，父目录本身不加密。
+                // 父目录同步时必须尝试解密，再用明文路径判断该子项是否属于加密路径，
+                // 否则会把同一个云端目录以密文名重复插入。
+                let candidate = self.display_name(&meta.name, true);
+                match candidate {
+                    Some(value)
+                        if self.is_encrypted_path(&self.node_path_sync(&parent_path, &value)) =>
+                    {
+                        item_encrypted = true;
+                        Some(value)
+                    }
+                    _ => Some(meta.name.clone()),
+                }
+            } else {
+                Some(meta.name.clone())
+            };
+            let Some(name) = name else {
                 continue;
             };
             if encrypted && Encryptor::is_encrypted_name(&meta.name) {
@@ -551,11 +679,12 @@ impl VfsCore {
             }
             // 加密文件在云端看到的是密文长度，目录刷新时还原为明文长度，
             // 否则 getattr 会把多出的头部/分块标记长度误报给上层。
-            if encrypted && !meta.is_dir {
+            if item_encrypted && !meta.is_dir {
                 if let Some(crypto) = &self.inner.crypto {
                     meta.size = crypto.plain_size(meta.size);
                 }
             }
+            child_encrypted.insert(name.clone(), item_encrypted);
             cloud.insert(name, meta);
         }
         if encrypted && encrypted_names > 0 && decrypted_names == 0 {
@@ -575,11 +704,19 @@ impl VfsCore {
 
         for (name, meta) in &cloud {
             if let Some(current) = existing_by_name.remove(name) {
+                let expected_encrypted = child_encrypted.get(name).copied().unwrap_or(encrypted);
                 let mut updated = false;
                 if current.file_id != meta.file_id {
                     self.inner
                         .inodes
                         .update_file_id(current.inode, &meta.file_id)
+                        .await?;
+                    updated = true;
+                }
+                if current.encrypted != expected_encrypted {
+                    self.inner
+                        .inodes
+                        .set_encrypted(current.inode, expected_encrypted)
                         .await?;
                     updated = true;
                 }
@@ -637,7 +774,7 @@ impl VfsCore {
                         } else {
                             self.inner.cfg.mount.file_mode()
                         },
-                        encrypted,
+                        encrypted: child_encrypted.get(name).copied().unwrap_or(encrypted),
                     })
                     .await?;
                 child_inodes.push(inode);
@@ -677,33 +814,67 @@ impl VfsCore {
         self.inner.cache.put(node.inode, child_inodes.clone()).await;
         self.inner.cache.invalidate(node.parent_inode).await;
 
-        if self.inner.dir_preload.load(Ordering::Relaxed) {
-            let depth = self.inner.preload_depth.load(Ordering::Relaxed);
+        // 关闭缓存的挂载点已要求每次回源，再递归预加载只会放大云端请求。
+        if allow_preload
+            && self.inner.dir_preload.load(Ordering::Relaxed)
+            && self.inner.storages.cache_enabled(&node.mount_id)
+        {
+            let depth = self.inner.preload_depth.load(Ordering::Relaxed).min(64);
             if depth > 0 {
-                self.spawn_preload(child_inodes, depth);
+                self.spawn_preload(child_inodes, depth, true);
             }
         }
         Ok(changed)
     }
 
-    fn spawn_preload(&self, inodes: Vec<i64>, depth: u32) {
+    fn spawn_preload(&self, inodes: Vec<i64>, depth: u32, root: bool) {
         if inodes.is_empty() || depth == 0 {
             return;
         }
+        // 只有最外层同步负责重置预算；递归层共享同一份额度。
+        let owns_run = root
+            && self
+                .inner
+                .preload_active
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if owns_run {
+            self.inner.preload_budget.store(2048, Ordering::Relaxed);
+        }
         let vfs = self.clone();
         tokio::spawn(async move {
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
             for inode in inodes.into_iter().take(64) {
-                let vfs = vfs.clone();
-                let permit = match semaphore.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => return,
+                let remaining = {
+                    let budget = &vfs.inner.preload_budget;
+                    let mut current = budget.load(Ordering::Relaxed);
+                    loop {
+                        if current == 0 {
+                            break 0;
+                        }
+                        match budget.compare_exchange(
+                            current,
+                            current - 1,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break current - 1,
+                            Err(actual) => current = actual,
+                        }
+                    }
                 };
+                if remaining == 0 {
+                    break;
+                }
+                let permit = match vfs.inner.preload_sem.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                let vfs = vfs.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Ok(node) = vfs.inner.inodes.get(inode).await {
                         if node.is_dir && !node.is_virtual() && vfs.dir_stale(&node) {
-                            let _ = vfs.sync_dir(&node).await;
+                            let _ = vfs.sync_dir_inner(&node, false).await;
                             if depth > 1 {
                                 if let Ok(children) = vfs.inner.inodes.children(inode).await {
                                     let dirs: Vec<i64> = children
@@ -712,12 +883,15 @@ impl VfsCore {
                                         .map(|c| c.inode)
                                         .take(32)
                                         .collect();
-                                    vfs.spawn_preload(dirs, depth - 1);
+                                    vfs.spawn_preload(dirs, depth - 1, false);
                                 }
                             }
                         }
                     }
                 });
+            }
+            if owns_run {
+                vfs.inner.preload_active.store(false, Ordering::Relaxed);
             }
         });
     }

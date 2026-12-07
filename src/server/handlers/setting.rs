@@ -13,6 +13,12 @@ pub(crate) const SETTINGS_KEY: &str = "runtime.settings";
 
 pub async fn get_settings(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     let stored = load_stored(&state).await;
+    let mount_configured = mount_configured_from(&stored);
+    let mount_path = if mount_configured {
+        mount_path_from(&stored, &state)
+    } else {
+        suggested_mount_path(&state)
+    };
     let io = state.vfs.io().config();
     let cache_ttl = state.vfs.cache().ttl();
     let cache_cfg = stored.get("cache").cloned().unwrap_or_else(|| json!({}));
@@ -58,6 +64,7 @@ pub async fn get_settings(State(state): State<ServerState>, _auth: AuthUser) -> 
             "file": state.cfg.logging.file,
         },
         "security": {
+            "enabled": state.vfs.security_enabled(),
             "encrypted": state.vfs.crypto().is_some(),
             "encrypted_paths": security.get("encrypted_paths").cloned().unwrap_or_else(|| json!(state.cfg.security.encrypted_paths)),
         },
@@ -74,7 +81,9 @@ pub async fn get_settings(State(state): State<ServerState>, _auth: AuthUser) -> 
             "lock_timeout_secs": state.cfg.webdav.lock_timeout_secs,
         },
         "mount": {
-            "path": state.cfg.mount.path,
+            "path": mount_path,
+            "configured": mount_configured,
+            "suggested_path": suggested_mount_path(&state),
             "allow_other": state.cfg.mount.allow_other,
             "read_only": state.cfg.mount.read_only,
             "auto_mount": state.cfg.mount.auto_mount,
@@ -139,6 +148,100 @@ pub async fn system(State(state): State<ServerState>, _auth: AuthUser) -> ApiRes
 pub async fn clear_cache(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     state.vfs.clear_cache().await;
     ok(json!({ "ok": true }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SetupMountInput {
+    pub path: String,
+}
+
+pub async fn setup_status(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
+    let stored = load_stored(&state).await;
+    let configured = mount_configured_from(&stored);
+    let suggested = suggested_mount_path(&state);
+    ok(json!({
+        "mount_configured": configured,
+        "mount_path": if configured { mount_path_from(&stored, &state) } else { suggested.clone() },
+        "suggested_mount_path": suggested,
+        "fuse_supported": crate::protocols::fuse::supported(),
+        "encryption_enabled": state.vfs.security_enabled(),
+        "webdav_enabled": state.webdav_enabled.load(Ordering::Relaxed),
+    }))
+}
+
+pub async fn setup_mount(
+    State(state): State<ServerState>,
+    auth: AuthUser,
+    Json(input): Json<SetupMountInput>,
+) -> ApiResult<Value> {
+    let raw = input.path.trim().to_string();
+    if raw.is_empty() {
+        return Err(FluxError::Invalid("默认挂载点不能为空".into()).into());
+    }
+    let path = std::path::PathBuf::from(&raw);
+    if !path.is_absolute() {
+        return Err(FluxError::Invalid("默认挂载点必须是绝对路径".into()).into());
+    }
+    if path.parent().is_none() {
+        return Err(FluxError::Invalid("不能直接挂载到文件系统根目录".into()).into());
+    }
+    tokio::fs::create_dir_all(&path).await.map_err(|err| {
+        FluxError::Config(format!("无法创建默认挂载点 {}: {err}", path.display()))
+    })?;
+    let mut stored = load_stored(&state).await;
+    if !stored.is_object() {
+        stored = json!({});
+    }
+    if !stored.get("mount").map(Value::is_object).unwrap_or(false) {
+        stored["mount"] = json!({});
+    }
+    stored["mount"]["path"] = json!(raw);
+    stored["mount"]["configured"] = json!(true);
+    state.db.set_json_setting(SETTINGS_KEY, &stored).await?;
+    audit(&state, &auth.username, "mount.setup", &raw).await;
+    ok(json!({
+        "mount_configured": true,
+        "mount_path": raw,
+    }))
+}
+
+pub(crate) fn mount_path_from(settings: &Value, state: &ServerState) -> String {
+    settings
+        .get("mount")
+        .and_then(|mount| mount.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&state.cfg.mount.path)
+        .to_string()
+}
+
+pub(crate) fn mount_configured_from(settings: &Value) -> bool {
+    settings
+        .get("mount")
+        .and_then(|mount| mount.get("configured"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// 给首次配置的推荐路径：保证是当前平台的绝对路径。
+///
+/// 配置默认值 `/CloudNAS` 只适用于 Unix；Windows 的 `/CloudNAS` 不是绝对路径，
+/// 因此回退到数据目录下的 `CloudNAS`。
+pub(crate) fn suggested_mount_path(state: &ServerState) -> String {
+    let configured = std::path::PathBuf::from(&state.cfg.mount.path);
+    if configured.is_absolute() {
+        return configured.to_string_lossy().to_string();
+    }
+    let data_dir = state.cfg.data_dir();
+    let absolute_data = if data_dir.is_absolute() {
+        data_dir
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(data_dir)
+    };
+    absolute_data.join("CloudNAS").to_string_lossy().to_string()
 }
 
 pub(crate) async fn apply_runtime(state: &ServerState, settings: &Value) -> Result<(), FluxError> {
@@ -215,6 +318,11 @@ pub(crate) async fn apply_runtime(state: &ServerState, settings: &Value) -> Resu
             state.webdav_enabled.store(enabled, Ordering::Relaxed);
         }
     }
+    if let Some(security) = settings.get("security") {
+        if let Some(enabled) = security.get("enabled").and_then(Value::as_bool) {
+            state.vfs.set_security_enabled(enabled);
+        }
+    }
     Ok(())
 }
 
@@ -265,6 +373,13 @@ fn validate(patch: &Value) -> Result<(), FluxError> {
         if let Some(ttl) = cache.get("meta_cache_ttl").and_then(Value::as_u64) {
             if !(1..=86400).contains(&ttl) {
                 return Err(FluxError::Invalid("缓存 TTL 必须在 1-86400 秒之间".into()));
+            }
+        }
+        if let Some(depth) = cache.get("preload_depth").and_then(Value::as_u64) {
+            if !(1..=64).contains(&depth) {
+                return Err(FluxError::Invalid(
+                    "目录预加载深度必须在 1-64 层之间".into(),
+                ));
             }
         }
     }

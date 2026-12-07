@@ -18,7 +18,8 @@ frame_ancestors = []
 
 [mount]
 # FUSE 挂载点（Linux / macOS；Windows 请使用 WebDAV）
-# 默认 /CloudNAS，启动时会自动创建；无权限时改成当前用户可写目录
+# 默认 /CloudNAS。首次登录管理后台会自动进入“默认挂载点配置”，
+# 保存后写入数据库并持久化；未配置前不会自动创建目录，也不会自动 FUSE 挂载。
 path = "/CloudNAS"
 allow_other = true
 default_uid = 0
@@ -34,7 +35,8 @@ attr_ttl_secs = 1
 entry_ttl_secs = 1
 
 [webdav]
-enable = true
+# 默认关闭，需在“设置 → WebDAV”或此处手动开启；开关状态会持久化到数据库
+enable = false
 # 留空表示与主服务共用端口
 # port = 19799
 path = "/dav"
@@ -59,7 +61,8 @@ meta_cache_size = 10000
 meta_cache_ttl = 300
 enable_persistent_cache = true
 dir_preload = true
-preload_depth = 2
+# 目录预加载深度：默认 10 层，可在设置页调整（1-64）；超过深度的目录按需加载
+preload_depth = 10
 quota_ttl_secs = 120
 event_retention = 5000
 
@@ -86,7 +89,13 @@ format = "text"
 ansi = true
 
 [security]
+# 默认启用文件名与内容加密。
+# 首次启动若未配置 encrypt_password，会自动生成 32 字节随机密钥，
+# 保存到数据库 settings.security.encrypt_password 和 data_dir/security.encrypt_password（Unix 0600）。
+# 如需自行托管密钥，可取消下行注释；修改后旧数据将无法解密，请先备份。
+# enabled = true
 # encrypt_password = "请替换为高强度口令"
+# 兼容旧版：仅对这些虚拟路径启用加密；新接入云盘通过单个存储的 encrypt_enabled 控制
 encrypted_paths = []
 
 [security.process_policy]
@@ -105,7 +114,13 @@ keep_finished = 200
 [[storages]]
 type = "aliyundrive_open"
 name = "阿里云盘"
-mount_path = "/aliyun"
+# 留空则按名称拼音自动生成 /aliyunpan；重名自动追加 -2、-3
+# mount_path = "/aliyunpan"
+# 只挂载云盘内某个文件夹（默认 / 表示根目录）
+root_path = "/"
+# 每个挂载路径独立配置：是否缓存元数据、是否加密文件名/内容
+cache_enabled = true
+encrypt_enabled = true
 enabled = true
 client_id = "your_app_key"
 client_secret = "your_app_secret"

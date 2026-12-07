@@ -17,6 +17,9 @@ pub struct StorageInput {
     pub name: Option<String>,
     pub provider: Option<String>,
     pub mount_path: Option<String>,
+    pub root_path: Option<String>,
+    pub cache_enabled: Option<bool>,
+    pub encrypt_enabled: Option<bool>,
     pub enabled: Option<bool>,
     #[serde(default)]
     pub config: Map<String, Value>,
@@ -41,6 +44,15 @@ pub struct BrowseQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CloudBrowseInput {
+    pub provider: String,
+    pub path: Option<String>,
+    pub storage_id: Option<String>,
+    #[serde(default)]
+    pub config: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Pan115QrStart {
     pub client_id: String,
 }
@@ -55,6 +67,15 @@ pub struct Pan115QrPoll {
 
 fn root() -> String {
     "/".into()
+}
+
+fn validate_root_path(path: &str) -> Result<(), FluxError> {
+    if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return Err(FluxError::Invalid(
+            "云盘根目录必须是云盘内的绝对路径，且不能包含 ..".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
@@ -75,6 +96,9 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
                 "name": record.name,
                 "provider": record.provider,
                 "mount_path": record.mount_path,
+                "root_path": record.root_path,
+                "cache_enabled": record.cache_enabled,
+                "encrypt_enabled": record.encrypt_enabled,
                 "enabled": record.enabled,
                 "created_at": record.created_at,
                 "updated_at": record.updated_at,
@@ -128,15 +152,53 @@ pub async fn create(
         .provider
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| FluxError::Invalid("请选择云盘类型".into()))?;
-    let mount_path = input
+    let explicit_mount = input
         .mount_path
-        .filter(|value| !value.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::config::normalize_mount_path);
+    let base_mount = explicit_mount
+        .clone()
         .unwrap_or_else(|| format!("/{}", crate::config::slug(&name)));
+    let mount_path = if explicit_mount.is_some() {
+        base_mount
+    } else {
+        state
+            .storages
+            .next_available_mount_path(&state.db, &base_mount, None)
+            .await?
+    };
+    if mount_path == "/" {
+        return Err(FluxError::Invalid("挂载路径不能是根目录 /".into()).into());
+    }
+    let root_path = input
+        .root_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::config::normalize_mount_path)
+        .unwrap_or_else(|| "/".into());
+    validate_root_path(&root_path)?;
+    let cache_enabled = input.cache_enabled.unwrap_or(true);
+    let encrypt_enabled = input
+        .encrypt_enabled
+        .unwrap_or_else(|| state.vfs.security_enabled());
     let enabled = input.enabled.unwrap_or(true);
     let config = Value::Object(input.config);
     let record = state
         .storages
-        .add(&state.db, &name, &provider, &mount_path, config, enabled)
+        .add(
+            &state.db,
+            &name,
+            &provider,
+            &mount_path,
+            &root_path,
+            cache_enabled,
+            encrypt_enabled,
+            config,
+            enabled,
+        )
         .await?;
     if enabled {
         if let Err(err) = state.vfs.sync_storage(&record).await {
@@ -177,6 +239,19 @@ pub async fn update(
         .mount_path
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(existing.mount_path.clone());
+    if crate::config::normalize_mount_path(&mount_path) == "/" {
+        return Err(FluxError::Invalid("挂载路径不能是根目录 /".into()).into());
+    }
+    let root_path = input
+        .root_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(crate::config::normalize_mount_path)
+        .unwrap_or_else(|| existing.root_path.clone());
+    validate_root_path(&root_path)?;
+    let cache_enabled = input.cache_enabled.unwrap_or(existing.cache_enabled);
+    let encrypt_enabled = input.encrypt_enabled.unwrap_or(existing.encrypt_enabled);
     let enabled = input.enabled.unwrap_or(existing.enabled);
     let merged = merge_config(
         state.storages.config(&id).unwrap_or_else(|| json!({})),
@@ -190,15 +265,27 @@ pub async fn update(
             &name,
             &provider,
             &mount_path,
+            &root_path,
+            cache_enabled,
+            encrypt_enabled,
             merged,
             enabled,
         )
         .await?;
     let mount_changed = crate::config::normalize_mount_path(&existing.mount_path)
         != crate::config::normalize_mount_path(&record.mount_path);
+    let root_changed = crate::config::normalize_mount_path(&existing.root_path)
+        != crate::config::normalize_mount_path(&record.root_path);
     let provider_changed = existing.provider != record.provider;
     let enabled_changed = existing.enabled != record.enabled;
-    if mount_changed || provider_changed || enabled_changed || !record.enabled {
+    let encrypt_changed = existing.encrypt_enabled != record.encrypt_enabled;
+    if mount_changed
+        || root_changed
+        || provider_changed
+        || enabled_changed
+        || encrypt_changed
+        || !record.enabled
+    {
         state.vfs.remove_storage_tree(&id).await?;
         if record.enabled {
             state.vfs.sync_storage(&record).await?;
@@ -369,6 +456,42 @@ pub async fn browse(
         "entries": entries,
         "breadcrumbs": breadcrumbs,
     }))
+}
+
+pub async fn cloud_folders(
+    State(state): State<ServerState>,
+    _auth: AuthUser,
+    Json(input): Json<CloudBrowseInput>,
+) -> ApiResult<Value> {
+    let mut config = input
+        .storage_id
+        .as_deref()
+        .and_then(|id| state.storages.config(id))
+        .unwrap_or_else(|| json!({}));
+    config = merge_config(config, input.config);
+    let provider = StorageManager::build_provider(
+        "__cloud_browse__",
+        &input.provider,
+        &config,
+        state.storages.http().clone(),
+    )?;
+    provider.refresh_auth().await?;
+    let path = crate::config::normalize_mount_path(input.path.as_deref().unwrap_or("/"));
+    let current_id = StorageManager::resolve_root_file_id(provider.as_ref(), &path).await?;
+    let entries = provider.list_dir(&current_id).await?;
+    let dirs: Vec<Value> = entries
+        .into_iter()
+        .filter(|entry| entry.is_dir)
+        .map(|entry| {
+            let child_path = if path == "/" {
+                format!("/{}", entry.name)
+            } else {
+                format!("{}/{}", path.trim_end_matches('/'), entry.name)
+            };
+            json!({ "name": entry.name, "path": child_path })
+        })
+        .collect();
+    ok(json!({ "path": path, "entries": dirs }))
 }
 
 fn mask_config(value: &Value) -> Value {

@@ -160,6 +160,13 @@ pub trait StorageProvider: Send + Sync {
     /// 授权刷新（Access Token 续期 / Cookie 校验）。
     async fn refresh_auth(&self) -> StorageResult<()>;
 
+    /// 当前访问令牌距过期还剩多少秒；`None` 表示适配器不提供精确到期时间。
+    ///
+    /// 后台续期任务会优先使用该值：剩余时间充足时跳过，临近到期才刷新。
+    async fn credential_expiry_secs(&self) -> Option<u64> {
+        None
+    }
+
     /// 导出刷新后的可持久化凭证（仅包含需要写回配置的字段）。
     ///
     /// 大多数云盘无需持久化；115 等会轮换 Refresh Token 的适配器返回新值，

@@ -23,6 +23,14 @@ pub struct StorageRecord {
     pub name: String,
     pub provider: String,
     pub mount_path: String,
+    /// 云盘内置根目录（虚拟路径，如 `/电影`）；`/` 表示云盘根目录。
+    pub root_path: String,
+    /// 解析后的云盘根目录 file_id；未启用/尚未解析时为空。
+    pub root_file_id: Option<String>,
+    /// 该挂载路径是否启用元数据缓存。
+    pub cache_enabled: bool,
+    /// 该挂载路径是否启用文件名/内容加密。
+    pub encrypt_enabled: bool,
     pub enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -85,7 +93,8 @@ impl StorageManager {
     /// 从数据库恢复所有云盘实例；单个实例失败不影响其他实例。
     pub async fn load(&self, db: &Db) -> Result<()> {
         let rows = sqlx::query(
-            "SELECT id, name, provider, config, mount_path, enabled, created_at, updated_at, last_error, last_sync_at
+            "SELECT id, name, provider, config, mount_path, root_path, root_file_id, cache_enabled, encrypt_enabled,
+                    enabled, created_at, updated_at, last_error, last_sync_at
              FROM storages ORDER BY created_at ASC",
         )
         .fetch_all(db.pool())
@@ -98,6 +107,10 @@ impl StorageManager {
                 name: row.get("name"),
                 provider: row.get("provider"),
                 mount_path: row.get("mount_path"),
+                root_path: row.get("root_path"),
+                root_file_id: row.get("root_file_id"),
+                cache_enabled: row.get::<i64, _>("cache_enabled") != 0,
+                encrypt_enabled: row.get::<i64, _>("encrypt_enabled") != 0,
                 enabled: row.get::<i64, _>("enabled") != 0,
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
@@ -248,51 +261,127 @@ impl StorageManager {
         for row in paths {
             let other: String = row.get("mount_path");
             // 挂载点不能相同，也不能互相嵌套：嵌套会破坏挂载树的删除与权限边界。
-            if other == path
-                || other.starts_with(&format!("{path}/"))
-                || path.starts_with(&format!("{other}/"))
-            {
+            if other == path {
                 return Err(FluxError::AlreadyExists(format!(
-                    "挂载路径与已有云盘冲突: {path}"
+                    "挂载路径已被占用：{path}。请修改挂载路径，或留空让系统按网盘名称拼音生成并在重名时追加 -2、-3"
+                )));
+            }
+            if other.starts_with(&format!("{path}/")) || path.starts_with(&format!("{other}/")) {
+                return Err(FluxError::AlreadyExists(format!(
+                    "挂载路径不能与已有云盘嵌套：{path}（已有 {other}）。请改用独立的平级路径"
                 )));
             }
         }
         Ok(())
     }
 
+    /// 将云盘内置路径解析成适配器使用的 file_id。空路径/`/` 直接返回根 ID。
+    pub async fn resolve_root_file_id(
+        provider: &dyn StorageProvider,
+        root_path: &str,
+    ) -> std::result::Result<String, StorageError> {
+        let path = crate::config::normalize_mount_path(root_path);
+        if path == "/" {
+            return Ok(provider.root_id());
+        }
+        let mut current = provider.root_id();
+        for segment in path.trim_matches('/').split('/') {
+            if segment.is_empty() {
+                continue;
+            }
+            let entries = provider.list_dir(&current).await?;
+            let found = entries
+                .into_iter()
+                .find(|entry| entry.is_dir && entry.name == segment)
+                .ok_or_else(|| {
+                    StorageError::NotFound(format!("云盘内置目录不存在: {path}（{segment}）"))
+                })?;
+            current = found.file_id;
+        }
+        Ok(current)
+    }
+
+    /// 生成不冲突的默认挂载点；重名时追加 `-2`、`-3`。
+    pub async fn next_available_mount_path(
+        &self,
+        db: &Db,
+        base: &str,
+        exclude_id: Option<&str>,
+    ) -> Result<String> {
+        let base = crate::config::normalize_mount_path(base);
+        for index in 1..=9999 {
+            let candidate = if index == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{index}")
+            };
+            if self
+                .ensure_mount_path_free(db, &candidate, exclude_id)
+                .await
+                .is_ok()
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(FluxError::AlreadyExists(format!(
+            "无法为 {base} 生成不冲突的挂载路径"
+        )))
+    }
+
+    pub fn cache_enabled(&self, id: &str) -> bool {
+        self.records
+            .read()
+            .expect("storage records poisoned")
+            .get(id)
+            .map(|record| record.cache_enabled)
+            .unwrap_or(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn add(
         &self,
         db: &Db,
         name: &str,
         provider: &str,
         mount_path: &str,
+        root_path: &str,
+        cache_enabled: bool,
+        encrypt_enabled: bool,
         config: Value,
         enabled: bool,
     ) -> Result<StorageRecord> {
         let mut config = config;
         let id = uuid::Uuid::new_v4().to_string();
         let mount_path = crate::config::normalize_mount_path(mount_path);
+        let root_path = crate::config::normalize_mount_path(root_path);
         if mount_path == "/" {
             return Err(FluxError::Invalid("云盘挂载路径不能是根目录".into()));
         }
         self.ensure_mount_path_free(db, &mount_path, None).await?;
         let instance = Self::build_provider(&id, provider, &config, self.http.clone())?;
+        let mut root_file_id = None;
         if enabled {
             // 首次启用时做一次轻量连通性检查，凭证错误立即反馈。
             instance.refresh_auth().await?;
             merge_credentials(&mut config, instance.export_credentials().await);
+            root_file_id = Some(Self::resolve_root_file_id(instance.as_ref(), &root_path).await?);
         }
         let now = now_ms();
         let encrypted_config = self.cipher.encrypt_json(&config)?;
         sqlx::query(
-            "INSERT INTO storages (id, name, provider, config, mount_path, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO storages
+                (id, name, provider, config, mount_path, root_path, root_file_id, cache_enabled, encrypt_enabled, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(name)
         .bind(provider)
         .bind(encrypted_config)
         .bind(&mount_path)
+        .bind(&root_path)
+        .bind(root_file_id.as_deref())
+        .bind(if cache_enabled { 1i64 } else { 0 })
+        .bind(if encrypt_enabled { 1i64 } else { 0 })
         .bind(if enabled { 1i64 } else { 0 })
         .bind(now)
         .bind(now)
@@ -303,6 +392,10 @@ impl StorageManager {
             name: name.to_string(),
             provider: provider.to_string(),
             mount_path,
+            root_path,
+            root_file_id,
+            cache_enabled,
+            encrypt_enabled,
             enabled,
             created_at: now,
             updated_at: now,
@@ -334,6 +427,9 @@ impl StorageManager {
         name: &str,
         provider: &str,
         mount_path: &str,
+        root_path: &str,
+        cache_enabled: bool,
+        encrypt_enabled: bool,
         config: Value,
         enabled: bool,
     ) -> Result<StorageRecord> {
@@ -342,29 +438,42 @@ impl StorageManager {
             .record(id)
             .ok_or_else(|| FluxError::NotFound(format!("云盘不存在: {id}")))?;
         let mount_path = crate::config::normalize_mount_path(mount_path);
+        let root_path = crate::config::normalize_mount_path(root_path);
         if mount_path == "/" {
             return Err(FluxError::Invalid("云盘挂载路径不能是根目录".into()));
         }
         self.ensure_mount_path_free(db, &mount_path, Some(id))
             .await?;
+        let mut root_file_id = record.root_file_id.clone();
         let instance = if enabled {
             let provider = Self::build_provider(id, provider, &config, self.http.clone())?;
             provider.refresh_auth().await?;
             merge_credentials(&mut config, provider.export_credentials().await);
+            root_file_id = Some(Self::resolve_root_file_id(provider.as_ref(), &root_path).await?);
             Some(provider)
         } else {
+            // 根目录变了但云盘处于停用状态时，等下次启用再解析，避免使用旧根 ID。
+            if record.root_path != root_path {
+                root_file_id = None;
+            }
             None
         };
         let now = now_ms();
         let encrypted_config = self.cipher.encrypt_json(&config)?;
         sqlx::query(
-            "UPDATE storages SET name = ?, provider = ?, config = ?, mount_path = ?, enabled = ?, updated_at = ?, last_error = NULL
+            "UPDATE storages
+             SET name = ?, provider = ?, config = ?, mount_path = ?, root_path = ?, root_file_id = ?,
+                 cache_enabled = ?, encrypt_enabled = ?, enabled = ?, updated_at = ?, last_error = NULL
              WHERE id = ?",
         )
         .bind(name)
         .bind(provider)
         .bind(encrypted_config)
         .bind(&mount_path)
+        .bind(&root_path)
+        .bind(root_file_id.as_deref())
+        .bind(if cache_enabled { 1i64 } else { 0 })
+        .bind(if encrypt_enabled { 1i64 } else { 0 })
         .bind(if enabled { 1i64 } else { 0 })
         .bind(now)
         .bind(id)
@@ -373,6 +482,10 @@ impl StorageManager {
         record.name = name.to_string();
         record.provider = provider.to_string();
         record.mount_path = mount_path;
+        record.root_path = root_path;
+        record.root_file_id = root_file_id;
+        record.cache_enabled = cache_enabled;
+        record.encrypt_enabled = encrypt_enabled;
         record.enabled = enabled;
         record.updated_at = now;
         record.last_error = None;
@@ -404,7 +517,15 @@ impl StorageManager {
             let instance = Self::build_provider(id, &record.provider, &config, self.http.clone())?;
             instance.refresh_auth().await?;
             merge_credentials(&mut config, instance.export_credentials().await);
+            let root_file_id =
+                Self::resolve_root_file_id(instance.as_ref(), &record.root_path).await?;
             self.write_config(db, id, &config).await?;
+            sqlx::query("UPDATE storages SET root_file_id = ? WHERE id = ?")
+                .bind(&root_file_id)
+                .bind(id)
+                .execute(db.pool())
+                .await?;
+            record.root_file_id = Some(root_file_id);
             self.configs
                 .write()
                 .expect("storage configs poisoned")
@@ -484,17 +605,77 @@ impl StorageManager {
             .collect();
         let mut failures = Vec::new();
         for (id, provider) in providers {
+            // 有精确到期时间的适配器只在临近到期时续期；没有到期信息的
+            // （115/Cookie/本地等）仍做一次轻量授权校验。
+            if let Some(remaining) = provider.credential_expiry_secs().await {
+                if remaining > 15 * 60 {
+                    continue;
+                }
+            }
             if let Err(err) = provider.refresh_auth().await {
                 tracing::warn!(storage = %id, "授权刷新失败: {err}");
+                self.touch_error(db, &id, Some(format!("授权续期失败: {err}")))
+                    .await;
                 failures.push((id, err.to_string()));
                 continue;
             }
             if let Err(err) = self.persist_credentials(db, &id).await {
                 tracing::warn!(storage = %id, "授权凭证持久化失败: {err}");
+                self.touch_error(db, &id, Some(format!("授权凭证保存失败: {err}")))
+                    .await;
                 failures.push((id, err.to_string()));
+                continue;
             }
+            self.touch_error(db, &id, None).await;
         }
         failures
+    }
+
+    /// 将网页授权得到的新凭证立即合并、校验并持久化到已有云盘。
+    ///
+    /// 用于“登录成功后自动保存”场景，避免用户关闭弹窗后丢失刚换到的令牌。
+    pub async fn apply_credentials(
+        &self,
+        db: &Db,
+        id: &str,
+        patch: Value,
+    ) -> Result<StorageRecord> {
+        let mut record = self
+            .record(id)
+            .ok_or_else(|| FluxError::NotFound(format!("云盘不存在: {id}")))?;
+        let mut config = self
+            .config(id)
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        merge_credentials(&mut config, Some(patch));
+        let instance = Self::build_provider(id, &record.provider, &config, self.http.clone())?;
+        instance.refresh_auth().await?;
+        merge_credentials(&mut config, instance.export_credentials().await);
+        let root_file_id = Self::resolve_root_file_id(instance.as_ref(), &record.root_path).await?;
+        self.write_config(db, id, &config).await?;
+        sqlx::query(
+            "UPDATE storages SET root_file_id = ?, last_error = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(&root_file_id)
+        .bind(now_ms())
+        .bind(id)
+        .execute(db.pool())
+        .await?;
+        record.root_file_id = Some(root_file_id);
+        record.last_error = None;
+        record.updated_at = now_ms();
+        self.records
+            .write()
+            .expect("storage records poisoned")
+            .insert(id.to_string(), record.clone());
+        self.configs
+            .write()
+            .expect("storage configs poisoned")
+            .insert(id.to_string(), config);
+        self.providers
+            .write()
+            .expect("storage providers poisoned")
+            .insert(id.to_string(), instance);
+        Ok(record)
     }
 
     /// 把提供者刷新后的凭证（如轮换后的 Refresh Token）加密写回数据库。

@@ -14,6 +14,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_indexes",
         include_str!("../../migrations/0002_indexes.sql"),
     ),
+    (
+        "0003_storage_mounts",
+        include_str!("../../migrations/0003_storage_mounts.sql"),
+    ),
 ];
 
 #[derive(Clone)]
@@ -53,7 +57,26 @@ impl Db {
             path: Some(path),
         };
         db.migrate().await?;
+        db.harden_file_permissions();
         Ok(db)
+    }
+
+    /// 数据库包含云盘凭证与加密主密钥，Unix 下收紧为仅属主可读写。
+    fn harden_file_permissions(&self) {
+        #[cfg(unix)]
+        if let Some(path) = &self.path {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let extra = path.with_file_name(format!(
+                    "{}{suffix}",
+                    path.file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default()
+                ));
+                let _ = std::fs::set_permissions(extra, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 
     /// 内存数据库（测试用）。单连接确保所有查询命中同一个库。
@@ -233,6 +256,25 @@ mod tests {
         assert_eq!(count, 0);
         db.set_setting("k", "v").await.unwrap();
         assert_eq!(db.get_setting("k").await.unwrap().as_deref(), Some("v"));
+    }
+
+    #[tokio::test]
+    async fn storage_mount_columns_are_migrated() {
+        let db = Db::open_memory().await.unwrap();
+        db.migrate().await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('storages')")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        for column in [
+            "root_path",
+            "root_file_id",
+            "cache_enabled",
+            "encrypt_enabled",
+        ] {
+            assert!(columns.iter().any(|item| item == column), "缺少列 {column}");
+        }
     }
 
     #[tokio::test]

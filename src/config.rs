@@ -122,7 +122,7 @@ pub struct WebDavConfig {
 impl Default for WebDavConfig {
     fn default() -> Self {
         Self {
-            enable: true,
+            enable: false,
             port: None,
             path: "/dav".into(),
             enable_anonymous: false,
@@ -178,7 +178,7 @@ impl Default for CacheConfig {
             meta_cache_ttl: 300,
             enable_persistent_cache: true,
             dir_preload: true,
-            preload_depth: 2,
+            preload_depth: 10,
             quota_ttl_secs: 120,
             event_retention: 5_000,
         }
@@ -248,12 +248,27 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
+    /// 是否默认给新接入的云盘启用文件名/内容加密。
+    pub enabled: bool,
+    /// 首次启动未配置时，会生成随机密码并以 0600 权限保存到数据目录。
     pub encrypt_password: Option<String>,
+    /// 兼容旧配置：这些虚拟路径下的挂载点强制加密。
     pub encrypted_paths: Vec<String>,
     pub process_policy: ProcessPolicyConfig,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            encrypt_password: None,
+            encrypted_paths: Vec::new(),
+            process_policy: ProcessPolicyConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,10 +315,23 @@ pub struct StorageConfig {
     pub name: String,
     #[serde(default)]
     pub mount_path: Option<String>,
+    /// 云盘内置目录，作为该挂载路径的根目录；"/" 表示云盘根目录。
+    #[serde(default = "default_root_path")]
+    pub root_path: String,
+    /// 该挂载路径是否启用元数据缓存。
+    #[serde(default = "default_true")]
+    pub cache_enabled: bool,
+    /// 是否对该挂载启用文件名/内容加密；未填写时遵循 security.enabled。
+    #[serde(default)]
+    pub encrypt_enabled: Option<bool>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(flatten)]
     pub options: toml::Table,
+}
+
+fn default_root_path() -> String {
+    "/".into()
 }
 
 fn default_true() -> bool {
@@ -313,8 +341,26 @@ fn default_true() -> bool {
 impl StorageConfig {
     pub fn mount_path(&self) -> String {
         self.mount_path
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(normalize_mount_path)
             .unwrap_or_else(|| format!("/{}", slug(&self.name)))
+    }
+
+    pub fn root_path(&self) -> String {
+        let path = self.root_path.trim();
+        if path.is_empty() {
+            "/".into()
+        } else if path.starts_with('/') {
+            normalize_mount_path(path)
+        } else {
+            normalize_mount_path(&format!("/{path}"))
+        }
+    }
+
+    pub fn encrypt_enabled(&self, default_enabled: bool) -> bool {
+        self.encrypt_enabled.unwrap_or(default_enabled)
     }
 }
 
@@ -401,6 +447,7 @@ impl AppConfig {
         }
         for storage in &mut self.storages {
             storage.mount_path = Some(normalize_mount_path(&storage.mount_path()));
+            storage.root_path = storage.root_path();
         }
         self.security.encrypted_paths = self
             .security
@@ -479,6 +526,11 @@ impl AppConfig {
                 "security.process_policy.mode 仅支持 off/allow/deny".into(),
             ));
         }
+        if !(1..=64).contains(&self.cache.preload_depth) {
+            return Err(FluxError::Config(
+                "cache.preload_depth 必须在 1 到 64 之间".into(),
+            ));
+        }
         let mut seen = std::collections::HashSet::new();
         let mut mount_paths: Vec<String> = Vec::new();
         for storage in &self.storages {
@@ -486,6 +538,13 @@ impl AppConfig {
             if path == "/" {
                 return Err(FluxError::Config(format!(
                     "云盘「{}」的 mount_path 不能是根目录 /",
+                    storage.name
+                )));
+            }
+            let root_path = storage.root_path();
+            if !root_path.starts_with('/') || root_path.split('/').any(|part| part == "..") {
+                return Err(FluxError::Config(format!(
+                    "云盘「{}」的 root_path 必须是云盘内的绝对路径，且不能包含 ..",
                     storage.name
                 )));
             }
@@ -524,6 +583,18 @@ impl AppConfig {
         }
         if !self.webdav.enable_anonymous && self.webdav.enable && self.webdav.port.is_none() {
             out.push("WebDAV 与后台共用端口，如需隔离可配置 webdav.port".into());
+        }
+        if !self.security.enabled {
+            out.push(
+                "文件名/内容加密默认已关闭：新接入云盘将以明文写入。已有加密云盘仍可读取，但不会自动解密。"
+                    .into(),
+            );
+        }
+        if self.cache.preload_depth > 20 {
+            out.push(format!(
+                "cache.preload_depth={} 层较大，首次目录同步可能产生较多云端请求；如非必要建议 10 层",
+                self.cache.preload_depth
+            ));
         }
         out
     }
@@ -576,14 +647,29 @@ pub fn parse_mode(value: &str) -> Option<u32> {
 }
 
 /// 生成 URL 友好的路径片段。
+/// 把云盘名称转换成安全的挂载目录名：中文转拼音，其余字符转小写连字符。
 pub fn slug(name: &str) -> String {
+    use pinyin::ToPinyin;
+
     let mut out = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if ch.is_alphanumeric() {
-            out.push(ch);
-        } else if !out.ends_with('-') && !out.is_empty() {
+            continue;
+        }
+        if ch.is_ascii_whitespace() || ch == '-' || ch == '_' {
+            if !out.ends_with('-') && !out.is_empty() {
+                out.push('-');
+            }
+            continue;
+        }
+        // 中文（含少量兼容汉字）转无声调拼音；非中文符号按分隔符处理。
+        let single = ch.to_string();
+        if let Some(pinyin) = single.as_str().to_pinyin().next().flatten() {
+            out.push_str(pinyin.plain());
+            continue;
+        }
+        if !out.ends_with('-') && !out.is_empty() {
             out.push('-');
         }
     }
@@ -661,6 +747,52 @@ mod tests {
     }
 
     #[test]
+    fn secure_defaults_match_product_requirements() {
+        let cfg = AppConfig::default();
+        assert!(cfg.security.enabled, "文件名/内容加密默认开启");
+        assert!(
+            cfg.security.encrypt_password.is_none(),
+            "首次启动自动生成密码"
+        );
+        assert_eq!(cfg.cache.preload_depth, 10, "目录预加载默认 10 层");
+        assert!(!cfg.webdav.enable, "WebDAV 默认关闭");
+        assert_eq!(cfg.mount.path, "/CloudNAS");
+    }
+
+    #[test]
+    fn slug_uses_pinyin_and_handles_specials() {
+        assert_eq!(slug("阿里云盘"), "aliyunpan");
+        assert_eq!(slug("我的 云盘"), "wode-yunpan");
+        assert_eq!(slug("My Drive_01"), "my-drive-01");
+        assert_eq!(slug("!!! ???"), "storage");
+        assert_eq!(slug(""), "storage");
+    }
+
+    #[test]
+    fn storage_config_separates_mount_and_root_paths() {
+        let storage: StorageConfig = toml::from_str(
+            "type = \"local\"\nname = \"本地\"\nmount_path = \"/local\"\nroot_path = \"电影/收藏/\"\n",
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.storages.push(storage);
+        cfg.normalize();
+        assert_eq!(cfg.storages[0].mount_path(), "/local");
+        assert_eq!(cfg.storages[0].root_path(), "/电影/收藏");
+    }
+
+    #[test]
+    fn rejects_invalid_preload_depth() {
+        let mut cfg = AppConfig::default();
+        cfg.cache.preload_depth = 0;
+        assert!(cfg.validate().is_err());
+        cfg.cache.preload_depth = 65;
+        assert!(cfg.validate().is_err());
+        cfg.cache.preload_depth = 64;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn accepts_readme_performance_alias() {
         let cfg: AppConfig = toml::from_str("[performance]\nmax_buffer_memory = 768\n").unwrap();
         assert_eq!(cfg.performance.max_buffer_memory_mb, 768);
@@ -676,6 +808,9 @@ mod tests {
             provider: "local".into(),
             name: "本地".into(),
             mount_path: Some("/local".into()),
+            root_path: "/".into(),
+            cache_enabled: true,
+            encrypt_enabled: None,
             enabled: true,
             options: toml::Table::new(),
         });
@@ -693,6 +828,9 @@ mod tests {
                 provider: "local".into(),
                 name: "本地".into(),
                 mount_path: Some("/local".into()),
+                root_path: "/".into(),
+                cache_enabled: true,
+                encrypt_enabled: None,
                 enabled: true,
                 options: toml::Table::new(),
             });

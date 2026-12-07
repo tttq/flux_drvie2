@@ -37,7 +37,7 @@
       '<thead><tr><th>名称 / 状态</th><th>类型</th><th>挂载点</th><th>容量</th><th style="text-align:right">操作</th></tr></thead>' +
       '<tbody id="storageRows"><tr><td colspan="5" class="topcoat-empty"><span class="topcoat-spinner"></span> 加载中…</td></tr></tbody>' +
       '</table></div>' +
-      '<div class="notice mt-16"><span class="notice__icon">ⓘ</span><div>云盘接入后会在统一命名空间中出现在对应挂载点。Windows 建议通过 WebDAV 访问；Linux/macOS 可使用 FUSE 挂载。</div></div>';
+      '<div class="notice mt-16"><span class="notice__icon">ⓘ</span><div>每条云盘记录是一个独立挂载路径：挂载路径是 VFS 虚拟路径，FUSE 挂载后会出现在默认挂载点下；根目录决定只暴露云盘内的哪个文件夹。Windows 建议通过 WebDAV 访问，Linux/macOS 可使用 FUSE。</div></div>';
 
     const rows = root.querySelector('#storageRows');
     const notice = root.querySelector('#storageNotice');
@@ -72,7 +72,9 @@
           '<div class="small muted mt-8">' + status + '</div>' +
           (record.last_error ? '<div class="topcoat-error" title="' + ui.escapeHtml(record.last_error) + '">' + ui.escapeHtml(record.last_error) + '</div>' : '') + '</td>' +
           '<td><div>' + ui.escapeHtml(info.label || record.provider) + '</div><div class="small muted mono">' + ui.escapeHtml(record.provider) + '</div></td>' +
-          '<td class="mono">' + ui.escapeHtml(record.mount_path) + '</td>' +
+          '<td class="mono">' + ui.escapeHtml(record.mount_path) +
+          '<div class="small muted mt-8">根目录 ' + ui.escapeHtml(record.root_path || '/') + '</div>' +
+          '<div class="small mt-8">' + (record.cache_enabled ? ui.badge('缓存', 'success') : ui.badge('缓存关闭', 'warning')) + ' ' + (record.encrypt_enabled ? ui.badge('加密', 'success') : ui.badge('明文', '')) + '</div></td>' +
           '<td class="quota-cell">' + quotaText + quotaBar + '</td>' +
           '<td><div class="table-actions">' +
           '<button class="topcoat-button topcoat-button--small" data-action="browse" data-id="' + ui.escapeHtml(record.id) + '">浏览</button>' +
@@ -124,7 +126,9 @@
       } catch (err) { ui.toast(err.message, 'error'); }
     }
 
-    root.querySelector('#storageAdd').addEventListener('click', function () {
+    root.querySelector('#storageAdd').addEventListener('click', async function () {
+      const ready = await window.Flux.ensureMountConfigured();
+      if (!ready) return;
       openEditor(null).then(function (changed) { if (changed) load(); });
     });
     root.querySelector('#storageReload').addEventListener('click', load);
@@ -156,11 +160,18 @@
       providerSelect.appendChild(h('option', { value: provider.id, text: provider.label + ' · ' + provider.id, selected: provider.id === currentProvider }));
     });
     const mountInput = h('input', { class: 'topcoat-text-input', value: record ? record.mount_path : '', placeholder: '/my-drive（留空自动生成）' });
+    const rootInput = h('input', { class: 'topcoat-text-input', value: record ? (record.root_path || '/') : '/', placeholder: '/ 或 /电影/收藏' });
+    const cacheInput = h('input', { type: 'checkbox', checked: record ? !!record.cache_enabled : true });
+    const encryptInput = h('input', { type: 'checkbox', checked: record ? !!record.encrypt_enabled : (window.Flux.state.setupStatus ? window.Flux.state.setupStatus.encryption_enabled !== false : true) });
     const enabledInput = h('input', { type: 'checkbox', checked: record ? record.enabled : true });
     const fieldsBox = h('div', { class: 'settings-grid' });
     const authBox = h('div', { class: 'mt-12' });
     const desc = h('div', { class: 'topcoat-hint' });
     const testResult = h('div', { class: 'small mt-8' });
+    const encryptWarning = h('div', { class: 'notice notice--warning mt-8 hidden' },
+      h('span', { class: 'notice__icon', text: '!' }),
+      h('div', { text: '关闭加密后，新写入该挂载点的文件名和内容将以明文保存；已加密数据仍会用当前密钥读取，但不会自动解密迁移。' })
+    );
 
     const body = h('div', null,
       h('div', { class: 'topcoat-form-row' },
@@ -168,11 +179,26 @@
         h('div', { class: 'topcoat-field' }, h('label', { text: '类型' }), providerSelect)
       ),
       h('div', { class: 'topcoat-form-row' },
-        h('div', { class: 'topcoat-field' }, h('label', { text: '挂载点' }), mountInput),
+        h('div', { class: 'topcoat-field' }, h('label', { text: '挂载路径' }), mountInput,
+          h('div', { class: 'topcoat-hint', text: '留空时按网盘名称拼音生成，如「阿里云盘」→ /aliyunpan；重名自动追加 -2、-3' })),
         h('div', { class: 'topcoat-field' }, h('label', { text: '状态' }),
           h('label', { class: 'topcoat-toggle' }, enabledInput, h('span', { class: 'topcoat-toggle__track' }), h('span', { text: '启用' }))
         )
       ),
+      h('div', { class: 'topcoat-form-row' },
+        h('div', { class: 'topcoat-field' }, h('label', { text: '云盘内根目录' }), rootInput,
+          h('div', { class: 'topcoat-hint', text: '只挂载该云盘文件夹；选择后保存时会解析为云盘 file_id' })),
+        h('div', { class: 'topcoat-field' }, h('label', { text: '目录浏览' }),
+          h('button', { class: 'topcoat-button', type: 'button', id: 'storageChooseFolder', text: '选择云盘文件夹' })
+        )
+      ),
+      h('div', { class: 'topcoat-form-row' },
+        h('div', { class: 'topcoat-field' }, h('label', { text: '缓存' }),
+          h('label', { class: 'topcoat-toggle' }, cacheInput, h('span', { class: 'topcoat-toggle__track' }), h('span', { text: '启用元数据缓存' }))),
+        h('div', { class: 'topcoat-field' }, h('label', { text: '加密' }),
+          h('label', { class: 'topcoat-toggle' }, encryptInput, h('span', { class: 'topcoat-toggle__track' }), h('span', { text: '文件名/内容加密' })))
+      ),
+      encryptWarning,
       h('hr', { class: 'topcoat-divider' }),
       h('div', { class: 'flex mb-8' }, h('strong', { text: '连接配置' }), desc),
       fieldsBox,
@@ -220,7 +246,91 @@
           h('span', { class: 'topcoat-hint', text: '先填写 AppID，再用 115 App 扫码，Token 会自动填入上方。' })
         ));
       }
+      if (currentProvider === 'aliyundrive_open' || currentProvider === 'baidupan') {
+        const oauthButton = h('button', { class: 'topcoat-button', type: 'button', text: '打开官方授权页' });
+        oauthButton.addEventListener('click', startOAuth);
+        authBox.appendChild(h('div', { class: 'flex' },
+          oauthButton,
+          h('span', { class: 'topcoat-hint', text: currentProvider === 'aliyundrive_open'
+            ? '填写 Client ID / Client Secret 后，跳转到阿里云盘官方授权页；成功后自动回写 Refresh Token。'
+            : '填写 AppKey / SecretKey 后，跳转到百度网盘官方授权页；成功后自动回写 Refresh/ Access Token。' })
+        ));
+      }
     }
+
+    async function saveStorage(autoSave) {
+      const name = nameInput.value.trim();
+      if (!name) {
+        ui.toast('请填写云盘名称', 'warning');
+        nameInput.focus();
+        return false;
+      }
+      if (!currentProvider) {
+        ui.toast('请选择云盘类型', 'warning');
+        return false;
+      }
+      const info = providerInfo(currentProvider);
+      const config = collectConfig();
+      const missing = (info.fields || []).filter(function (field) {
+        return field.required && !record && (config[field.name] === undefined || config[field.name] === '');
+      });
+      if (missing.length) {
+        ui.toast('请填写：' + missing.map(function (field) { return field.label; }).join('、'), 'warning');
+        return false;
+      }
+      const payload = {
+        name: name,
+        provider: currentProvider,
+        mount_path: mountInput.value.trim(),
+        root_path: rootInput.value.trim() || '/',
+        cache_enabled: cacheInput.checked,
+        encrypt_enabled: encryptInput.checked,
+        enabled: enabledInput.checked,
+        config: config
+      };
+      try {
+        if (record) {
+          await api.put('/api/storages/' + encodeURIComponent(record.id), payload);
+          ui.toast('云盘已更新', 'success');
+        } else {
+          await api.post('/api/storages', payload);
+          ui.toast('云盘已接入', 'success');
+        }
+        changed = true;
+        if (!autoSave) dialog.close();
+        return true;
+      } catch (err) {
+        ui.toast(err.message, 'error');
+        return false;
+      }
+    }
+
+    encryptInput.addEventListener('change', async function () {
+      const was = record ? !!record.encrypt_enabled : true;
+      if (!encryptInput.checked && was) {
+        const yes = await ui.confirm('关闭加密后，新写入该挂载点的文件名与内容将以明文保存；已有加密数据仍需原密钥读取。确定关闭？', {
+          danger: true,
+          title: '关闭文件名/内容加密',
+          confirmText: '仍然关闭'
+        });
+        if (!yes) {
+          encryptInput.checked = true;
+          return;
+        }
+      } else if (encryptInput.checked && record && !record.encrypt_enabled) {
+        const yes = await ui.confirm('该云盘此前以明文保存。现在开启加密后，云端已有的明文文件不会自动加密，且可能无法在加密视图中显示。建议新建云盘时启用加密。确定继续？', {
+          danger: true,
+          title: '对已有云盘开启加密',
+          confirmText: '仍然开启'
+        });
+        if (!yes) {
+          encryptInput.checked = false;
+          return;
+        }
+      }
+      encryptWarning.classList.toggle('hidden', encryptInput.checked);
+    });
+    encryptWarning.classList.toggle('hidden', encryptInput.checked);
 
     function collectConfig() {
       const config = {};
@@ -239,6 +349,198 @@
       const input = fieldsBox.querySelector('[data-field="' + name + '"]');
       if (input) input.value = value || '';
     }
+
+    function fieldValue(name) {
+      const input = fieldsBox.querySelector('[data-field="' + name + '"]');
+      return input ? String(input.value || '').trim() : '';
+    }
+
+    function oauthCredentials() {
+      if (currentProvider === 'baidupan') {
+        return { client_id: fieldValue('app_key'), client_secret: fieldValue('secret_key') };
+      }
+      return { client_id: fieldValue('client_id'), client_secret: fieldValue('client_secret') };
+    }
+
+    async function startOAuth() {
+      const credentials = oauthCredentials();
+      if (!record && (!credentials.client_id || !credentials.client_secret)) {
+        ui.toast(currentProvider === 'baidupan' ? '请先填写 AppKey 与 SecretKey' : '请先填写 Client ID 与 Client Secret', 'warning');
+        return;
+      }
+      // 先同步打开窗口，避免 await 之后被浏览器拦截。
+      const popup = window.open('', '_blank', 'width=920,height=760');
+      let start;
+      try {
+        start = await api.post('/api/storages/oauth/start', {
+          provider: currentProvider,
+          client_id: credentials.client_id,
+          client_secret: credentials.client_secret,
+          storage_id: record ? record.id : undefined
+        });
+      } catch (err) {
+        if (popup) popup.close();
+        ui.toast(err.message, 'error');
+        return;
+      }
+      if (popup) popup.location.href = start.authorize_url;
+      const status = h('div', { class: 'small mt-12', text: popup ? '已打开官方授权页，请在浏览器中完成登录…' : '浏览器拦截了弹窗，请点击下方链接打开官方授权页。' });
+      const link = h('a', { href: start.authorize_url, target: '_blank', rel: 'noopener', text: start.authorize_url });
+      const body = h('div', null,
+        h('div', { class: 'notice' },
+          h('span', { class: 'notice__icon', text: 'ⓘ' }),
+          h('div', null,
+            h('strong', { text: '官方授权登录' }),
+            h('div', { class: 'mt-8', text: '这是网盘官方登录页，FluxDrive 不会接触你的账号密码。授权回调地址：' + start.redirect_uri })
+          )
+        ),
+        status,
+        h('div', { class: 'topcoat-hint mt-12', style: 'word-break:break-all' }, link)
+      );
+      const dialog = ui.modal({ title: '等待网盘授权', body: body, actions: [{ label: '取消' }] });
+      let stopped = false;
+      let attempts = 0;
+      let timer = null;
+      function stop() {
+        stopped = true;
+        if (timer) window.clearInterval(timer);
+        timer = null;
+      }
+      async function tick() {
+        if (stopped) return;
+        attempts += 1;
+        if (attempts > 150) {
+          status.textContent = '授权超时，请关闭后重新发起';
+          stop();
+          return;
+        }
+        try {
+          const result = await api.get('/api/storages/oauth/result?state=' + encodeURIComponent(start.state), { cacheTtl: 0 });
+          if (stopped) return;
+          if (result.status === 'ok') {
+            stop();
+            const token = result.token || {};
+            setFieldValue('access_token', token.access_token || '');
+            setFieldValue('refresh_token', token.refresh_token || '');
+            status.textContent = '授权成功，凭证已自动写入。';
+            status.style.color = '#007a00';
+            ui.toast('网盘授权成功', 'success');
+            if (record) {
+              changed = true;
+              status.textContent = '授权成功，云端凭证已自动保存；关闭编辑窗口后列表会刷新。';
+            } else {
+              const name = nameInput.value.trim();
+              if (name) {
+                status.textContent = '授权成功，正在保存云盘…';
+                const saved = await saveStorage();
+                if (!saved) status.textContent = '授权成功，但保存失败，请检查表单后重试。';
+              } else {
+                status.textContent = '授权成功，请填写云盘名称后点击“保存”。';
+              }
+            }
+            window.setTimeout(function () { dialog.close(); }, 900);
+            return;
+          }
+          if (result.status === 'error') {
+            status.textContent = '授权失败：' + (result.message || '未知错误');
+            status.style.color = '#ee1111';
+            stop();
+            return;
+          }
+          status.textContent = '已打开官方授权页，等待授权结果…';
+        } catch (err) {
+          status.textContent = '查询授权结果失败：' + err.message;
+        }
+      }
+      const observer = new MutationObserver(function () {
+        if (!document.body.contains(dialog.backdrop)) {
+          stop();
+          observer.disconnect();
+        }
+      });
+      observer.observe(document.body, { childList: true });
+      timer = window.setInterval(tick, 2000);
+      tick();
+    }
+
+    async function chooseCloudFolder() {
+      const info = providerInfo(currentProvider);
+      if (!info || !info.id) {
+        ui.toast('请先选择云盘类型', 'warning');
+        return;
+      }
+      let currentPath = rootInput.value.trim() || '/';
+      const pathLabel = h('div', { class: 'mono small mb-8', text: currentPath });
+      const list = h('div', { class: 'browser__list' });
+      const status = h('div', { class: 'small muted mt-8' });
+      const chooseButton = h('button', { class: 'topcoat-button--cta', type: 'button', text: '选择当前文件夹' });
+      const upButton = h('button', { class: 'topcoat-button', type: 'button', text: '上一级' });
+      const body = h('div', null,
+        h('div', { class: 'notice' }, h('span', { class: 'notice__icon', text: 'ⓘ' }), h('div', { text: '浏览的是云盘内置目录。选择后，该挂载路径只会显示此文件夹下的内容。' })),
+        h('div', { class: 'flex mt-12 mb-8' }, upButton, chooseButton),
+        h('div', { class: 'topcoat-field' }, h('label', { text: '当前路径' }), pathLabel),
+        list,
+        status
+      );
+      const dialog = ui.modal({ title: '选择云盘文件夹', body: body, wide: true, footer: false });
+      let disposed = false;
+
+      async function load(path) {
+        currentPath = path || '/';
+        pathLabel.textContent = currentPath;
+        list.innerHTML = '<div class="topcoat-empty"><span class="topcoat-spinner"></span> 读取云盘目录…</div>';
+        try {
+          const result = await api.post('/api/storages/folders', {
+            provider: currentProvider,
+            storage_id: record ? record.id : undefined,
+            config: collectConfig(),
+            path: currentPath
+          });
+          if (disposed) return;
+          currentPath = result.path || currentPath;
+          pathLabel.textContent = currentPath;
+          const entries = result.entries || [];
+          list.innerHTML = '';
+          if (!entries.length) {
+            list.appendChild(h('div', { class: 'topcoat-empty', text: '当前文件夹下没有子文件夹' }));
+          } else {
+            entries.forEach(function (entry) {
+              const row = h('button', { class: 'file-row', type: 'button' });
+              row.appendChild(h('div', { class: 'file-row__icon', text: '📁' }));
+              row.appendChild(h('div', { class: 'file-row__name', text: entry.name }));
+              row.appendChild(h('div', { class: 'file-row__size', text: '进入' }));
+              row.addEventListener('click', function () { load(entry.path); });
+              list.appendChild(row);
+            });
+          }
+          upButton.disabled = currentPath === '/';
+          status.textContent = '共 ' + entries.length + ' 个子文件夹';
+        } catch (err) {
+          if (!disposed) list.innerHTML = '<div class="topcoat-empty">' + ui.escapeHtml(err.message) + '</div>';
+        }
+      }
+
+      upButton.addEventListener('click', function () {
+        if (currentPath === '/') return;
+        const idx = currentPath.replace(/\/+$/, '').lastIndexOf('/');
+        load(idx <= 0 ? '/' : currentPath.slice(0, idx));
+      });
+      chooseButton.addEventListener('click', function () {
+        rootInput.value = currentPath || '/';
+        dialog.close();
+        ui.toast('已选择云盘文件夹：' + rootInput.value, 'success');
+      });
+      const observer = new MutationObserver(function () {
+        if (!document.body.contains(dialog.backdrop)) {
+          disposed = true;
+          observer.disconnect();
+        }
+      });
+      observer.observe(document.body, { childList: true });
+      load(currentPath);
+    }
+
+    body.querySelector('#storageChooseFolder').addEventListener('click', chooseCloudFolder);
 
     async function startPan115Auth() {
       const clientInput = fieldsBox.querySelector('[data-field="client_id"]');
@@ -298,6 +600,11 @@
             status.style.color = '#007a00';
             stop();
             ui.toast('115 授权成功', 'success');
+            if (nameInput.value.trim()) {
+              status.textContent = '授权成功，正在保存云盘…';
+              const saved = await saveStorage(true);
+              status.textContent = saved ? '授权成功，凭证已自动保存' : '授权成功，但保存失败，请检查表单';
+            }
             window.setTimeout(function () { dialog.close(); }, 700);
             return;
           }
@@ -360,40 +667,7 @@
         {
           label: '保存',
           primary: true,
-          onClick: async function () {
-            const name = nameInput.value.trim();
-            if (!name) { ui.toast('请填写云盘名称', 'warning'); return; }
-            if (!currentProvider) { ui.toast('请选择云盘类型', 'warning'); return; }
-            const info = providerInfo(currentProvider);
-            const config = collectConfig();
-            const missing = (info.fields || []).filter(function (field) {
-              return field.required && !record && (config[field.name] === undefined || config[field.name] === '');
-            });
-            if (missing.length) {
-              ui.toast('请填写：' + missing.map(function (f) { return f.label; }).join('、'), 'warning');
-              return;
-            }
-            const payload = {
-              name: name,
-              provider: currentProvider,
-              mount_path: mountInput.value.trim(),
-              enabled: enabledInput.checked,
-              config: config
-            };
-            try {
-              if (record) {
-                await api.put('/api/storages/' + encodeURIComponent(record.id), payload);
-                ui.toast('云盘已更新', 'success');
-              } else {
-                await api.post('/api/storages', payload);
-                ui.toast('云盘已接入', 'success');
-              }
-              changed = true;
-              dialog.close();
-            } catch (err) {
-              ui.toast(err.message, 'error');
-            }
-          }
+          onClick: function () { saveStorage(false); }
         }
       ]
     });

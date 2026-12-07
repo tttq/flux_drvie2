@@ -125,11 +125,15 @@ pub(crate) fn build_webdav_only(state: ServerState) -> Router {
 }
 
 fn api_router() -> Router<ServerState> {
-    use crate::server::handlers::{auth, dashboard, files, mount, setting, storage, task, webdav};
+    use crate::server::handlers::{
+        auth, dashboard, files, mount, oauth, setting, storage, task, webdav,
+    };
     Router::new()
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
+        .route("/setup/status", get(setting::setup_status))
+        .route("/setup/mount", post(setting::setup_mount))
         .route("/dashboard/overview", get(dashboard::overview))
         .route("/dashboard/bandwidth", get(dashboard::bandwidth))
         .route("/events", get(dashboard::events))
@@ -153,6 +157,10 @@ fn api_router() -> Router<ServerState> {
         )
         .route("/storages/test", post(storage::test))
         .route("/storages/browse", get(storage::browse))
+        .route("/storages/folders", post(storage::cloud_folders))
+        .route("/storages/oauth/start", post(oauth::start))
+        .route("/storages/oauth/callback", get(oauth::callback))
+        .route("/storages/oauth/result", get(oauth::result))
         .route(
             "/storages/{id}",
             get(storage::get_one)

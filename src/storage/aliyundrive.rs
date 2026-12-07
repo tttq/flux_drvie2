@@ -401,6 +401,19 @@ impl StorageProvider for AliyunDriveProvider {
         Ok(())
     }
 
+    async fn credential_expiry_secs(&self) -> Option<u64> {
+        let state = self.token.lock().expect("aliyun token poisoned");
+        if state.access_token.is_empty() {
+            return Some(0);
+        }
+        Some(
+            state
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+        )
+    }
+
     async fn list_dir(&self, dir_id: &str) -> StorageResult<Vec<FileMeta>> {
         let drive_id = self.drive_id().await?;
         let mut items = Vec::new();

@@ -105,11 +105,13 @@
         cacheForm.innerHTML = '';
         const cacheSizeInput = numberInput(cache.meta_cache_size, 100, 1000000);
         cacheSizeInput.disabled = true;
+        const preloadDepthInput = numberInput(cache.preload_depth === undefined ? 10 : cache.preload_depth, 1, 64);
+        preloadDepthInput.id = 'preloadDepth';
         cacheForm.appendChild(h('div', { class: 'settings-grid' },
           field('元数据缓存 TTL（秒）', numberInput(cache.meta_cache_ttl, 1, 86400), '目录列表缓存时间，过大可能看不到云端变更'),
           field('云盘缓存条目上限', cacheSizeInput, '由配置文件 cache.meta_cache_size 控制，重启后生效'),
           field('目录预加载', toggleInput('cacheDirPreload', cache.dir_preload !== false)),
-          field('预加载深度', numberInput(cache.preload_depth, 1, 8), '挂载/刷新时预取目录层数')
+          field('预加载深度', preloadDepthInput, '默认 10 层，可配置 1-64 层；超过深度的目录按需加载')
         ));
         taskForm.innerHTML = '';
         const taskBox = h('div', { class: 'settings-grid' },
@@ -142,10 +144,53 @@
           field('预读块数', numberInput(perf.readahead_chunks, 1, 32)),
           field('最大重试次数', numberInput(perf.max_retries, 0, 20), '云盘读取失败时的最大重试次数')
         ));
-        securityBox.innerHTML = '' +
-          '<div class="toggle-row"><div><div class="toggle-row__title">文件名/内容加密</div><div class="toggle-row__desc">' + (security.encrypted ? '已启用（Argon2id + ChaCha20-Poly1305）' : '未启用，可在配置文件中设置 security.encrypt_password') + '</div></div>' + ui.badge(security.encrypted ? '已加密' : '未启用', security.encrypted ? 'success' : '') + '</div>' +
-          '<div class="toggle-row"><div><div class="toggle-row__title">加密路径</div><div class="toggle-row__desc mono">' + ui.escapeHtml((security.encrypted_paths || []).join(', ') || '无') + '</div></div></div>' +
-          '<div class="toggle-row"><div><div class="toggle-row__title">数据库</div><div class="toggle-row__desc mono">' + ui.escapeHtml((data.server && data.server.data_dir) || '-') + '</div></div></div>';
+        securityBox.innerHTML = '';
+        const securityToggle = h('input', { type: 'checkbox', id: 'securityEnabled', checked: security.enabled !== false });
+        const securityHint = h('div', {
+          class: 'notice notice--warning mt-8' + (security.enabled !== false ? ' hidden' : '')
+        });
+        securityHint.innerHTML = '<span class="notice__icon">!</span><div>关闭后，新接入的云盘默认以明文保存文件名和内容；已有加密云盘仍会用现有密钥读取，但不会自动解密或迁移。</div>';
+        securityToggle.addEventListener('change', async function () {
+          if (!securityToggle.checked) {
+            const yes = await ui.confirm('关闭默认加密后，新接入的云盘文件名和内容会以明文写入云端。已有加密数据不会被自动解密。确定关闭？', {
+              danger: true,
+              title: '关闭默认加密',
+              confirmText: '仍然关闭'
+            });
+            if (!yes) {
+              securityToggle.checked = true;
+              return;
+            }
+          }
+          securityHint.classList.toggle('hidden', securityToggle.checked);
+        });
+        securityBox.appendChild(h('div', { class: 'toggle-row' },
+          h('div', null,
+            h('div', { class: 'toggle-row__title', text: '默认文件名/内容加密' }),
+            h('div', { class: 'toggle-row__desc', text: '新接入云盘默认启用；每个挂载路径仍可单独覆盖' })
+          ),
+          h('label', { class: 'topcoat-toggle' }, securityToggle, h('span', { class: 'topcoat-toggle__track' }), h('span', { text: '启用' }))
+        ));
+        securityBox.appendChild(securityHint);
+        securityBox.appendChild(h('div', { class: 'toggle-row' },
+          h('div', null,
+            h('div', { class: 'toggle-row__title', text: '加密密钥' }),
+            h('div', { class: 'toggle-row__desc', text: security.encrypted ? '已就绪（首次启动自动生成，数据库与数据目录双重保存）' : '未就绪' })
+          ),
+          ui.badge(security.encrypted ? '密钥已就绪' : '缺少密钥', security.encrypted ? 'success' : 'warning')
+        ));
+        securityBox.appendChild(h('div', { class: 'toggle-row' },
+          h('div', null,
+            h('div', { class: 'toggle-row__title', text: '旧版加密路径' }),
+            h('div', { class: 'toggle-row__desc mono', text: (security.encrypted_paths || []).join(', ') || '无' })
+          )
+        ));
+        securityBox.appendChild(h('div', { class: 'toggle-row' },
+          h('div', null,
+            h('div', { class: 'toggle-row__title', text: '数据目录' }),
+            h('div', { class: 'toggle-row__desc mono', text: (data.server && data.server.data_dir) || '-' })
+          )
+        ));
       }
 
       function toggleInput(id, checked, label) {
@@ -274,7 +319,7 @@
           return input ? input.value : undefined;
         };
         const checked = function (id, fallback) {
-          const input = taskForm.querySelector('#' + id) || cacheForm.querySelector('#' + id) || perfForm.querySelector('#' + id);
+          const input = taskForm.querySelector('#' + id) || cacheForm.querySelector('#' + id) || perfForm.querySelector('#' + id) || securityBox.querySelector('#' + id);
           return input ? input.checked : fallback;
         };
         const perfInputs = perfForm.querySelectorAll('input[type="number"]');
@@ -282,7 +327,7 @@
           cache: {
             meta_cache_ttl: parseInt(cacheForm.querySelector('input[type="number"]').value, 10),
             dir_preload: checked('cacheDirPreload', true),
-            preload_depth: parseInt(cacheForm.querySelectorAll('input[type="number"]')[2].value, 10),
+            preload_depth: parseInt(cacheForm.querySelector('#preloadDepth').value, 10) || 10,
             enabled: true
           },
           performance: {
@@ -304,7 +349,10 @@
             level: taskForm.querySelector('#logLevel').value
           },
           webdav: {
-            enabled: checked('webdavEnabled', true)
+            enabled: checked('webdavEnabled', false)
+          },
+          security: {
+            enabled: checked('securityEnabled', true)
           }
         };
         saveButton.disabled = true;

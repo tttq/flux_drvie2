@@ -422,6 +422,19 @@ impl StorageProvider for BaiduPanProvider {
         Ok(())
     }
 
+    async fn credential_expiry_secs(&self) -> Option<u64> {
+        let state = self.token.lock().expect("baidu token poisoned");
+        if state.access_token.is_empty() {
+            return Some(0);
+        }
+        Some(
+            state
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+        )
+    }
+
     async fn list_dir(&self, dir_id: &str) -> StorageResult<Vec<FileMeta>> {
         self.list_raw(dir_id).await
     }

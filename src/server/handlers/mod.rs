@@ -2,6 +2,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod files;
 pub mod mount;
+pub mod oauth;
 pub mod setting;
 pub mod storage;
 pub mod task;

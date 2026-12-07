@@ -52,6 +52,9 @@ async fn build_vfs(
             "本地测试",
             "local",
             "/local",
+            "/",
+            true,
+            false,
             json!({ "path": store.to_string_lossy() }),
             true,
         )
@@ -59,6 +62,73 @@ async fn build_vfs(
         .expect("注册本地云盘");
     vfs.sync_storage(&record).await.expect("同步本地云盘");
     (vfs, storages, db, cfg)
+}
+
+#[tokio::test]
+async fn security_password_is_generated_and_persisted() {
+    let dir = TempDir::new().unwrap();
+    let (_vfs, _storages, db, cfg) = build_vfs(dir.path(), None, Vec::new()).await;
+    let password = db
+        .get_setting("security.encrypt_password")
+        .await
+        .unwrap()
+        .expect("首次启动应生成加密主密钥");
+    assert!(password.len() >= 40, "应为 32 字节随机值的 Base64 编码");
+    let key_file = cfg.data_dir().join("security.encrypt_password");
+    assert_eq!(
+        std::fs::read_to_string(&key_file).unwrap().trim(),
+        password,
+        "数据库与密钥文件保存内容应一致"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "Unix 下密钥文件必须为 0600");
+    }
+}
+
+#[tokio::test]
+async fn storage_mount_settings_are_independent_and_deduplicated() {
+    let dir = TempDir::new().unwrap();
+    let (vfs, storages, db, _cfg) = build_vfs(dir.path(), Some("test-password"), Vec::new()).await;
+    let path = storages
+        .next_available_mount_path(&db, "/local", None)
+        .await
+        .unwrap();
+    assert_eq!(path, "/local-2");
+
+    std::fs::create_dir_all(dir.path().join("store2/sub")).unwrap();
+    let record = storages
+        .add(
+            &db,
+            "第二个本地盘",
+            "local",
+            &path,
+            "/sub",
+            false,
+            true,
+            json!({ "path": dir.path().join("store2").to_string_lossy() }),
+            true,
+        )
+        .await
+        .expect("注册第二个挂载路径");
+    assert_eq!(record.root_path, "/sub");
+    assert!(!record.cache_enabled);
+    assert!(record.encrypt_enabled);
+    vfs.sync_storage(&record).await.expect("同步第二个挂载点");
+
+    // 从数据库读取，确认挂载路径、根目录、缓存与加密开关独立保存。
+    let row: (String, i64, i64) = sqlx::query_as(
+        "SELECT root_path, cache_enabled, encrypt_enabled FROM storages WHERE mount_path = ?",
+    )
+    .bind("/local-2")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, "/sub");
+    assert_eq!(row.1, 0);
+    assert_eq!(row.2, 1);
 }
 
 #[test]
@@ -90,6 +160,9 @@ fn config_roundtrip_and_duplicate_mount_rejected() {
         provider: "local".into(),
         name: "a".into(),
         mount_path: Some("/same".into()),
+        root_path: "/".into(),
+        cache_enabled: true,
+        encrypt_enabled: None,
         enabled: true,
         options: toml::Table::new(),
     });
@@ -97,6 +170,9 @@ fn config_roundtrip_and_duplicate_mount_rejected() {
         provider: "local".into(),
         name: "b".into(),
         mount_path: Some("/same".into()),
+        root_path: "/".into(),
+        cache_enabled: true,
+        encrypt_enabled: None,
         enabled: true,
         options: toml::Table::new(),
     });
@@ -527,6 +603,9 @@ async fn vfs_rejects_rename_into_self_or_across_mounts() {
             "第二个本地盘",
             "local",
             "/local2",
+            "/",
+            true,
+            false,
             json!({ "path": dir.path().join("store2").to_string_lossy() }),
             true,
         )

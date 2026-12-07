@@ -20,6 +20,9 @@ pub struct FuseInput {
 }
 
 pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
+    let stored = crate::server::handlers::setting::load_stored(&state).await;
+    let mount_path = crate::server::handlers::setting::mount_path_from(&stored, &state);
+    let configured = crate::server::handlers::setting::mount_configured_from(&stored);
     let storages = state.storages.list();
     let mount_points: Vec<Value> = storages
         .into_iter()
@@ -27,6 +30,9 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
             json!({
                 "name": record.name,
                 "mount_path": record.mount_path,
+                "root_path": record.root_path,
+                "cache_enabled": record.cache_enabled,
+                "encrypt_enabled": record.encrypt_enabled,
                 "provider": record.provider,
                 "enabled": record.enabled,
                 "status": if record.enabled { "mounted" } else { "disabled" },
@@ -42,7 +48,8 @@ pub async fn list(State(state): State<ServerState>, _auth: AuthUser) -> ApiResul
         .map(|path| path.to_string_lossy().to_string());
     ok(json!({
         "fuse_supported": fuse_supported(),
-        "mount_point": state.cfg.mount.path,
+        "mount_point": mount_path,
+        "configured": configured,
         "mounted": active_mount.is_some(),
         "active_mount": active_mount,
         "auto_mount": state.cfg.mount.auto_mount,
@@ -62,11 +69,26 @@ pub async fn start_fuse(
             FluxError::Unsupported("当前平台不支持 FUSE（Windows 请使用 WebDAV）".into()).into(),
         );
     }
-    let path = input.path.unwrap_or_else(|| state.cfg.mount.path.clone());
+    let stored = crate::server::handlers::setting::load_stored(&state).await;
+    let configured = crate::server::handlers::setting::mount_configured_from(&stored);
+    let default_path = crate::server::handlers::setting::mount_path_from(&stored, &state);
+    if !configured {
+        return Err(FluxError::Invalid(
+            "默认挂载点尚未配置，请先完成默认挂载点配置（POST /api/setup/mount）".into(),
+        )
+        .into());
+    }
+    let path = input.path.unwrap_or(default_path);
     let path = path.trim().to_string();
     if path.is_empty() {
         return Err(FluxError::Invalid("挂载点不能为空".into()).into());
     }
+    if !PathBuf::from(&path).is_absolute() {
+        return Err(FluxError::Invalid("FUSE 挂载点必须是绝对路径".into()).into());
+    }
+    tokio::fs::create_dir_all(&path)
+        .await
+        .map_err(|err| FluxError::Config(format!("无法创建挂载点 {path}: {err}")))?;
     {
         let active = state.fuse_mount.lock().expect("fuse mount poisoned");
         if let Some(current) = active.as_ref() {
@@ -106,12 +128,14 @@ pub async fn start_fuse(
 pub async fn stop_fuse(State(state): State<ServerState>, _auth: AuthUser) -> ApiResult<Value> {
     #[cfg(all(unix, feature = "fuse"))]
     {
+        let stored = crate::server::handlers::setting::load_stored(&state).await;
+        let fallback = crate::server::handlers::setting::mount_path_from(&stored, &state);
         let path = state
             .fuse_mount
             .lock()
             .expect("fuse mount poisoned")
             .clone()
-            .unwrap_or_else(|| PathBuf::from(&state.cfg.mount.path));
+            .unwrap_or_else(|| PathBuf::from(fallback));
         let result = tokio::task::spawn_blocking(move || {
             for helper in ["fusermount3", "fusermount"] {
                 match std::process::Command::new(helper)

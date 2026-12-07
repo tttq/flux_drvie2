@@ -408,8 +408,9 @@ impl Filesystem for CloudFuseFs {
 | 接口分组 | 核心能力 |
 | --- | --- |
 | 仪表盘接口 | 返回系统状态、存储总量、活跃任务、带宽速率 |
-| 云盘管理接口 | 云盘增删、授权刷新、容量查询、目录浏览 |
-| 挂载管理接口 | 挂载点增删、参数配置（allow_other、UID/GID）、挂载状态控制 |
+| 云盘管理接口 | 云盘增删、官方 OAuth 授权、授权刷新、容量查询、云盘内文件夹浏览 |
+| 挂载管理接口 | 默认挂载点配置、FUSE 挂载参数（allow_other、UID/GID）、挂载状态控制 |
+| 初始化接口 | 登录后读取 `GET /api/setup/status`，通过 `POST /api/setup/mount` 持久化默认挂载点 |
 | WebDAV 接口 | 服务启停、用户管理、权限配置、访问日志 |
 | 任务管理接口 | 跨云复制、上传、下载任务查询、暂停、取消 |
 | 系统设置接口 | 缓存配置、并发参数、临时目录、日志级别 |
@@ -886,7 +887,8 @@ async fn concurrent_read(
 
 ### 8.1 阿里云盘 Open
 
-- 授权：OAuth2 扫码授权，Refresh Token 定期刷新 Access Token
+- 授权：OAuth2 官方授权页（`openapi.alipan.com/oauth/authorize`），填写 Client ID / Client Secret 后跳转；授权成功自动回写并校验 Refresh Token
+- 续期：后台每 5 分钟检查，令牌剩余不足 15 分钟时自动刷新；失败写入 `last_error`
 - 核心能力：官方开放 API，支持完整文件操作、分片上传、范围下载
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
 - 适配要点：实现请求限流与退避重试，规避接口频率限制
@@ -900,7 +902,8 @@ async fn concurrent_read(
 
 ### 8.3 百度网盘
 
-- 授权：OAuth2 官方授权
+- 授权：OAuth2 官方授权页（`openapi.baidu.com/oauth/2.0/authorize`），填写 AppKey / SecretKey 后跳转；授权成功自动回写凭证
+- 续期：后台按令牌剩余时间自动续期，失败写入 `last_error` 并在云盘列表提示
 - 核心能力：开放平台 API，支持基础文件操作
 - 秒传：MD5 + 分片 MD5 组合校验
 - 适配要点：普通账号单连接限速，配合多线程分片读取提升速度
@@ -974,7 +977,8 @@ kernel_cache = true
 max_readahead = 131072
 
 [webdav]
-enable = true
+# 默认关闭；在管理后台开启后会持久化到数据库
+enable = false
 port = 19798
 path = "/dav"
 enable_anonymous = false
@@ -989,6 +993,14 @@ password = "your_password"
 meta_cache_size = 10000
 meta_cache_ttl = 300
 enable_persistent_cache = true
+dir_preload = true
+# 默认 10 层，可配置 1-64；超过深度按需加载
+preload_depth = 10
+
+[security]
+# 默认开启；未配置 encrypt_password 时首次启动自动生成并安全保存
+enabled = true
+# encrypt_password = "your_strong_password"
 
 [performance]
 default_chunk_size = 4194304
@@ -999,15 +1011,23 @@ max_buffer_memory = 512
 type = "aliyundrive_open"
 name = "我的阿里云盘"
 refresh_token = "your_refresh_token"
-mount_path = "/aliyun"
+# 留空则按名称拼音生成 /wodealiyunpan，重名追加 -2
+# 只挂载云盘内的某个目录
+root_path = "/"
+# 每个挂载路径独立配置
+cache_enabled = true
+encrypt_enabled = true
 
 [[storages]]
-type = "115pan"
+type = "pan115"
 name = "我的115网盘"
 client_id = "your_app_id"
 access_token = "your_access_token"
 refresh_token = "your_refresh_token"
 mount_path = "/pan115"
+root_path = "/"
+cache_enabled = true
+encrypt_enabled = true
 ```
 
 ### 10.3 启动与访问
@@ -1024,10 +1044,14 @@ mount_path = "/pan115"
 ```
 
 - 管理后台访问：`http://NAS_IP:19798`
-- 首次登录默认账号 `admin`，密码 `admin`；登录后请立刻修改 `[admin].password`
-- WebDAV 访问地址：`http://NAS_IP:19798/dav`
-- 默认挂载点由 `[mount].path` 指定，缺省为 `/CloudNAS`，启动时会自动创建该目录；
-  fnOS 包内默认放在应用数据目录的 `CloudNAS` 下。若当前用户无权限，请改成可写路径。
+- 首次登录默认账号 `admin`，密码 `admin`；登录成功后会自动弹出“默认挂载点配置”，保存后持久化，后续启动直接复用。
+- 默认挂载点指 FUSE 的 OS 挂载目录（缺省推荐 `/CloudNAS`）；未配置前不会自动创建、也不会自动 FUSE 挂载。
+- WebDAV 默认关闭；在“设置 → WebDAV”开启后保存开关状态。访问地址：`http://NAS_IP:19798/dav`
+- 添加云盘时挂载路径可留空：系统按云盘名称拼音生成主文件夹，如「阿里云盘」→ `/aliyunpan`；重名自动追加 `-2`、`-3`，用户手填冲突时会提示修改。
+- 目录预加载默认 10 层（1-64 可配置），超过深度按需加载。
+- 文件名与内容加密默认开启；首次启动自动生成随机 `security.encrypt_password`，保存到数据库与 `data_dir/security.encrypt_password`（Unix 0600）。关闭加密只影响后续写入/新挂载，已有加密数据仍用原密钥读取。
+- 每个挂载路径独立保存 `root_path`（云盘内置根目录）、`cache_enabled`、`encrypt_enabled`；同一云盘可添加多条挂载记录。
+- 阿里云盘/百度网盘使用各自官方 OAuth 登录页，115 使用自带扫码登录；授权成功后凭证自动回写。后台每 5 分钟检查一次，临近到期（15 分钟内）自动续期，失败会写入 `last_error` 并在云盘列表提示。
 - 嵌入 iframe：在配置中开启 `server.iframe_embedding = true`，服务端会发送
   `Content-Security-Policy: frame-ancestors ...`，允许内部面板嵌入；默认关闭以防点击劫持。
 
