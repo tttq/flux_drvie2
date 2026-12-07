@@ -893,7 +893,7 @@ async fn concurrent_read(
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
 - 适配要点：实现请求限流与退避重试，规避接口频率限制；网页登录得到的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
 - 隐私说明：扫码、短信验证码和账号密码都在阿里云盘官方登录页输入，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
-- 浏览器限制：父页面无法读取跨域 iframe（`passport.aliyundrive.com`）的 Cookie、localStorage 或 DOM，这是浏览器同源策略，不是配置问题。FluxDrive 通过官方页 `postMessage` 的 `loginResult`（含 `bizExt`）解析凭证；如果某些浏览器/风控场景下官方页不返回该消息，可改用“从飞牛导入”已挂载目录，或使用带 WebView 的桌面壳。
+- 浏览器限制：父页面无法读取跨域 iframe（`passport.aliyundrive.com`）的 Cookie、localStorage 或 DOM，**也无法向其中注入脚本**（访问 `iframe.contentWindow.document` 会直接抛 `SecurityError`），这是浏览器同源策略，不是配置问题。FluxDrive 通过官方页 `postMessage` 的 `loginResult`（含 `bizExt`）解析凭证；如果某些浏览器/风控场景下官方页不返回该消息，可改用弹框内的“应用内扫码”，或“从飞牛导入”已挂载目录，或使用带 WebView 的桌面壳。
 
 ### 8.2 115 网盘
 
@@ -917,7 +917,16 @@ async fn concurrent_read(
 - 只支持 Linux/fnOS 服务端；Windows 开发环境会明确提示不支持。`/proc/mounts` 里的 CIFS 用户名密码会脱敏，不会传到前端。
 - 该方式导入的是“目录”，不会把 fnOS 内的网盘账号/Token 复制到 FluxDrive 数据库；删除 FluxDrive 记录也不会卸载 fnOS 挂载。
 
-### 8.5 扩展规范
+### 8.5 首次启动初始化向导
+
+- 启动时先检查默认配置路径（`--config` 指定，未指定时为 `./config.toml`）：如果文件不存在，或 `[admin]` 账号密码为空、仍是默认密码 `admin`，或缺少 `server.data_dir`，则不会直接启动正式服务，而是先提供一个只包含初始化页面的轻量 HTTP 服务。
+- 浏览器打开 `http://NAS_IP:19798/` 即可看到初始化页，填写**数据存储路径**、**默认挂载点**、**管理员账号**、**管理员密码**（至少 6 位，不允许 `admin`），提交后写入同一份 `config.toml`（Unix 权限 0600）。
+- 写入只覆盖上述字段，手工写过的端口、WebDAV 开关、缓存等配置原样保留；现有配置解析失败时不会覆盖，直接报错退出。
+- 提交完成后向导监听立即释放，同一进程内直接以新配置启动正式服务，页面轮询 `/api/healthz` 后自动跳转到登录页，无需手工重启。
+- 已经配置好存储路径与管理员凭据的 `config.toml`（密码不是 `admin`）会跳过向导，直接启动；升级安装不会重复弹向导。
+- `--init-config` 生成的配置刻意留空管理员账号密码，下一次启动即进入向导；`--check-config` 会额外打印仍待初始化的原因。
+
+### 8.6 扩展规范
 
 新增云盘仅需实现 `StorageProvider` Trait 并注册至存储管理器，上层逻辑零修改：
 
@@ -963,7 +972,8 @@ async fn concurrent_read(
 
 ### 10.2 典型配置文件（config.toml）
 
-启动时必须显式传入 `--config`，不再自动使用默认路径：
+`--config` 可省略，默认读取工作目录下的 `config.toml`；文件不存在或关键项未填写时，
+首次启动会先进入网页初始化向导，由向导把存储路径与管理员凭据写入同一份文件：
 
 ```
 [server]
@@ -1042,18 +1052,22 @@ encrypt_enabled = true
 ### 10.3 启动与访问
 
 ```
-# 生成配置（--config 必填）
-./flux_drive2 --init-config --config config.toml
+# 首次运行：无需先生成配置，直接启动后按提示在浏览器完成初始化
+./flux_drive2
 
-# 前台运行
+# 指定配置路径运行（首次同样会进入初始化向导）
 ./flux_drive2 --config config.toml
+
+# 仅生成配置文件后退出（生成的配置留空管理员凭据，下次启动进入向导）
+./flux_drive2 --init-config --config config.toml
 
 # 后台守护进程运行
 ./flux_drive2 --config config.toml --daemon
 ```
 
 - 管理后台访问：`http://NAS_IP:19798`
-- 首次登录默认账号 `admin`，密码 `admin`；登录成功后会自动弹出“默认挂载点配置”，保存后持久化，后续启动直接复用。
+- 首次启动自动进入初始化向导：设置数据存储路径、默认挂载点、管理员账号与密码（至少 6 位，不能是 `admin`）；提交后写入 `config.toml` 并直接启动，无需手工重启。
+- 之后使用向导里设置的账号密码登录；登录成功后会自动弹出“默认挂载点配置”，保存后持久化，后续启动直接复用。
 - 默认挂载点指 FUSE 的 OS 挂载目录（缺省推荐 `/CloudNAS`）；未配置前不会自动创建、也不会自动 FUSE 挂载。
 - WebDAV 默认关闭；在“设置 → WebDAV”开启后保存开关状态。访问地址：`http://NAS_IP:19798/dav`
 - 添加云盘时挂载路径可留空：系统按云盘名称拼音生成主文件夹，如「阿里云盘」→ `/aliyunpan`；重名自动追加 `-2`、`-3`，用户手填冲突时会提示修改。
@@ -1075,7 +1089,8 @@ encrypt_enabled = true
 - Release 自动附加 `SHA256SUMS`
 
 飞牛应用模板位于 `packaging/fnos`。安装时会生成
-`$TRIM_PKGETC/config.toml`，首次登录后请立刻修改默认密码。
+`$TRIM_PKGETC/config.toml`（管理员账号密码留空），第一次打开应用会进入初始化向导，
+设置存储路径与管理员账号密码后写回该文件；已经填写过凭据的配置不会再弹向导。
 
 ---
 

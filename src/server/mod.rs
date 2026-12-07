@@ -1,5 +1,6 @@
 //! HTTP 服务装配：管理 API、WebDAV、前端静态资源与 FUSE 自动挂载。
 
+pub mod bootstrap;
 pub mod frontend;
 pub mod handlers;
 pub mod middleware;

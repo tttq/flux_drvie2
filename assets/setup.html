@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2d89ef">
+  <title>FluxDrive · 初始化</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f7fb;
+      --card: #ffffff;
+      --line: #e4e9f2;
+      --text: #1f2937;
+      --muted: #667085;
+      --accent: #2d89ef;
+      --accent-dark: #1f6fd0;
+      --danger: #d92d20;
+      --danger-bg: #fef3f2;
+      --ok: #067647;
+      --ok-bg: #ecfdf3;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 20px;
+      background:
+        radial-gradient(1100px 520px at 8% -12%, #dbeafe 0%, transparent 60%),
+        radial-gradient(900px 480px at 92% 4%, #e8f1ff 0%, transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    .wrap { width: 100%; max-width: 520px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: 0 24px 60px -28px rgba(16, 24, 40, .35);
+      padding: 30px 30px 26px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+    .logo {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, #4aa3ff, #2d89ef 55%, #1f6fd0);
+      color: #fff; font-weight: 700; font-size: 19px;
+      display: grid; place-items: center;
+      box-shadow: 0 8px 18px -8px rgba(45, 137, 239, .9);
+    }
+    .brand h1 { margin: 0; font-size: 19px; letter-spacing: .2px; }
+    .brand p { margin: 0; color: var(--muted); font-size: 12.5px; }
+    .notice {
+      display: none;
+      margin-bottom: 18px;
+      padding: 11px 13px;
+      border-radius: 10px;
+      background: #fffaeb;
+      border: 1px solid #fedf89;
+      color: #93370d;
+      font-size: 13px;
+    }
+    .notice ul { margin: 4px 0 0; padding-left: 18px; }
+    .field { margin-bottom: 16px; }
+    .field label {
+      display: flex; align-items: center; justify-content: space-between;
+      font-weight: 600; font-size: 13px; margin-bottom: 6px;
+    }
+    .field .hint { font-weight: 400; color: var(--muted); font-size: 12px; }
+    .field input {
+      width: 100%;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #fbfcfe;
+      color: var(--text);
+      font: inherit;
+      transition: border-color .15s, box-shadow .15s, background .15s;
+    }
+    .field input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: #fff;
+      box-shadow: 0 0 0 3px rgba(45, 137, 239, .16);
+    }
+    .field .note { margin-top: 5px; color: var(--muted); font-size: 12px; }
+    .divider { height: 1px; background: var(--line); margin: 20px 0 18px; }
+    button {
+      width: 100%; height: 44px; margin-top: 4px;
+      border: 0; border-radius: 11px;
+      background: linear-gradient(180deg, #3d97f2, #2477e0);
+      color: #fff; font: inherit; font-weight: 600; letter-spacing: .3px;
+      cursor: pointer;
+      box-shadow: 0 10px 22px -12px rgba(45, 137, 239, .95);
+      transition: transform .12s, filter .12s, box-shadow .12s;
+    }
+    button:hover { filter: brightness(1.04); }
+    button:active { transform: translateY(1px); }
+    button:disabled { cursor: default; filter: grayscale(.15) brightness(.95); opacity: .75; }
+    .error {
+      display: none;
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--danger-bg);
+      border: 1px solid #fecdca;
+      color: var(--danger);
+      font-size: 13px;
+    }
+    .foot { margin-top: 16px; color: var(--muted); font-size: 12px; text-align: center; }
+    .foot code { color: #344054; background: #f2f4f7; padding: 1px 6px; border-radius: 5px; }
+    .done { display: none; text-align: center; padding: 8px 4px 4px; }
+    .done .tick {
+      width: 54px; height: 54px; margin: 4px auto 14px;
+      border-radius: 50%; background: var(--ok-bg); color: var(--ok);
+      display: grid; place-items: center; font-size: 26px;
+      border: 1px solid #abefc6;
+    }
+    .done h2 { margin: 0 0 6px; font-size: 18px; }
+    .done p { margin: 0; color: var(--muted); font-size: 13px; }
+    .spinner {
+      width: 16px; height: 16px; margin: 16px auto 0;
+      border: 2px solid #d0d5dd; border-top-color: var(--accent);
+      border-radius: 50%; animation: spin .9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card" id="card">
+      <div class="brand">
+        <div class="logo">F</div>
+        <div>
+          <h1>FluxDrive</h1>
+          <p>首次启动初始化 · 完成后自动写入配置文件</p>
+        </div>
+      </div>
+
+      <div class="notice" id="notice"></div>
+
+      <form id="form" autocomplete="off" novalidate>
+        <div class="field">
+          <label for="dataDir">数据存储路径 <span class="hint">必填</span></label>
+          <input id="dataDir" name="dataDir" type="text" spellcheck="false" placeholder="/vol1/fluxdrive">
+          <div class="note">数据库、缓存与临时文件保存在这里。换目录后从新目录开始，旧目录数据不会自动迁移。</div>
+        </div>
+
+        <div class="field">
+          <label for="mountPath">默认挂载点 <span class="hint">CloudNAS 目录</span></label>
+          <input id="mountPath" name="mountPath" type="text" spellcheck="false">
+          <div class="note">FUSE / WebDAV 暴露的根目录，未启用 FUSE 时只用于展示。</div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field">
+          <label for="username">管理员账号 <span class="hint">登录管理后台使用</span></label>
+          <input id="username" name="username" type="text" spellcheck="false" autocapitalize="off" placeholder="admin">
+        </div>
+
+        <div class="field">
+          <label for="password">管理员密码 <span class="hint">至少 6 位，不能是 admin</span></label>
+          <input id="password" name="password" type="password" autocomplete="new-password" placeholder="设置一个安全的密码">
+        </div>
+
+        <div class="field">
+          <label for="confirm">确认密码</label>
+          <input id="confirm" name="confirm" type="password" autocomplete="new-password" placeholder="再次输入密码">
+        </div>
+
+        <button id="submit" type="submit">完成初始化并启动服务</button>
+        <div class="error" id="error"></div>
+      </form>
+
+      <p class="foot">配置将写入 <code id="configPath">config.toml</code></p>
+    </div>
+
+    <div class="card done" id="done">
+      <div class="tick">✓</div>
+      <h2>初始化完成</h2>
+      <p id="doneText">正在以新配置启动 FluxDrive…</p>
+      <div class="spinner"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var state = { defaults: null, mountTouched: false, busy: false };
+      var $ = function (id) { return document.getElementById(id); };
+
+      function showError(message) {
+        var box = $('error');
+        box.textContent = message;
+        box.style.display = 'block';
+      }
+
+      function clearError() {
+        $('error').style.display = 'none';
+      }
+
+      async function loadStatus() {
+        try {
+          var res = await fetch('/api/setup/status', { cache: 'no-store' });
+          var payload = await res.json();
+          var data = payload.data || {};
+          state.defaults = data.defaults || {};
+          $('dataDir').value = state.defaults.data_dir || '';
+          $('mountPath').value = state.defaults.mount_path || '';
+          $('username').value = state.defaults.username || 'admin';
+          if (data.config_path) $('configPath').textContent = data.config_path;
+          if (Array.isArray(data.reasons) && data.reasons.length) {
+            var notice = $('notice');
+            notice.innerHTML = '<strong>需要先完成初始化</strong><ul></ul>';
+            var list = notice.querySelector('ul');
+            data.reasons.forEach(function (reason) {
+              var li = document.createElement('li');
+              li.textContent = reason;
+              list.appendChild(li);
+            });
+            notice.style.display = 'block';
+          }
+        } catch (err) {
+          showError('无法读取初始化信息：' + err.message);
+        }
+      }
+
+      function bindMountHint() {
+        var dataDir = $('dataDir');
+        dataDir.addEventListener('input', function () {
+          if (state.mountTouched) return;
+          var base = dataDir.value.replace(/[\\/]+$/, '');
+          if (!base) return;
+          var sep = base.indexOf('\\') >= 0 && base.indexOf('/') < 0 ? '\\' : '/';
+          $('mountPath').value = base + sep + 'CloudNAS';
+        });
+        $('mountPath').addEventListener('input', function () {
+          state.mountTouched = true;
+        });
+      }
+
+      function showDone() {
+        $('card').style.display = 'none';
+        $('done').style.display = 'block';
+      }
+
+      async function waitForServer() {
+        var started = Date.now();
+        while (Date.now() - started < 40000) {
+          await new Promise(function (resolve) { setTimeout(resolve, 800); });
+          try {
+            var res = await fetch('/api/healthz', { cache: 'no-store' });
+            if (res.ok) {
+              location.replace('/');
+              return;
+            }
+          } catch (_) { /* 服务切换中，继续等待 */ }
+        }
+        $('doneText').textContent = '服务启动较慢，请稍后手动刷新页面。';
+        document.querySelector('.spinner').style.display = 'none';
+      }
+
+      async function submit(event) {
+        event.preventDefault();
+        if (state.busy) return;
+        clearError();
+        var payload = {
+          data_dir: $('dataDir').value.trim(),
+          mount_path: $('mountPath').value.trim(),
+          username: $('username').value.trim(),
+          password: $('password').value,
+          confirm_password: $('confirm').value
+        };
+        if (!payload.data_dir) return showError('请填写数据存储路径');
+        if (!payload.username) return showError('请填写管理员账号');
+        if (!payload.password) return showError('请填写管理员密码');
+        if (payload.password.length < 6) return showError('管理员密码至少 6 个字符');
+        if (payload.password === 'admin') return showError('不能继续使用默认密码 admin');
+        if (payload.password !== payload.confirm_password) return showError('两次输入的密码不一致');
+
+        state.busy = true;
+        $('submit').disabled = true;
+        $('submit').textContent = '正在写入配置…';
+        try {
+          var res = await fetch('/api/setup/bootstrap', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          var body = await res.json().catch(function () { return {}; });
+          if (!res.ok || body.code !== 0) {
+            throw new Error(body.message || '初始化失败');
+          }
+          showDone();
+          waitForServer();
+        } catch (err) {
+          showError(err.message || '初始化失败');
+          state.busy = false;
+          $('submit').disabled = false;
+          $('submit').textContent = '完成初始化并启动服务';
+        }
+      }
+
+      $('form').addEventListener('submit', submit);
+      bindMountHint();
+      loadStatus();
+    })();
+  </script>
+</body>
+</html>

@@ -136,6 +136,7 @@ fn api_router() -> Router<ServerState> {
         auth, dashboard, files, fnos, mount, oauth, setting, storage, task, webdav,
     };
     Router::new()
+        .route("/healthz", get(healthz))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
@@ -219,6 +220,15 @@ async fn api_not_found() -> Response {
         "data": null,
     }));
     (StatusCode::NOT_FOUND, body).into_response()
+}
+
+/// 无需登录的存活探针：初始化向导用它判断正式服务是否已经接管端口。
+async fn healthz() -> Json<serde_json::Value> {
+    Json(json!({
+        "code": 0,
+        "message": "ok",
+        "data": { "version": env!("CARGO_PKG_VERSION") },
+    }))
 }
 
 #[cfg(test)]

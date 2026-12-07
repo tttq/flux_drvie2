@@ -50,9 +50,10 @@ max_depth_infinity_entries = 10000
 [admin]
 enable = true
 port = 19798
-# 首次登录默认账号 admin，密码 admin；登录后请立即修改
-username = "admin"
-password = "admin"
+# 留空表示尚未初始化：首次启动会进入网页初始化向导，由向导写入账号密码；
+# 填写后启动时直接使用，不再弹向导。
+username = ""
+password = ""
 session_ttl_hours = 24
 login_rate_limit = 10
 

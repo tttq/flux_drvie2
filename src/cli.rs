@@ -15,8 +15,8 @@ use tracing_subscriber::EnvFilter;
     about = "FluxDrive —— 将多云盘聚合为本地文件系统（FUSE / WebDAV / 管理后台）"
 )]
 struct Cli {
-    /// 配置文件路径（必填；可先用 --init-config 生成）
-    #[arg(short, long, value_name = "FILE")]
+    /// 配置文件路径（默认 ./config.toml；首次启动会通过网页向导自动生成）
+    #[arg(short, long, value_name = "FILE", default_value_os_t = default_config_path())]
     config: PathBuf,
     /// 生成配置文件后退出
     #[arg(long)]
@@ -55,45 +55,91 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// 默认配置路径：优先 `FLUX_CONFIG`，否则工作目录下的 config.toml。
+///
+/// fnOS 由启动脚本显式传 `--config "$TRIM_PKGETC/config.toml"`，
+/// 因此这里的“默认路径”在应用商店安装场景下就是应用自己的 etc 目录。
+/// 命令行覆盖项。初始化向导会把正式配置重新从 config.toml 载入，
+/// 因此这些只在内存里生效的覆盖需要在向导结束后重新应用一次。
+struct Overrides {
+    listen: Option<String>,
+    port: Option<u16>,
+    data_dir: Option<PathBuf>,
+    log_level: Option<String>,
+}
+
+fn apply_overrides(cfg: &mut AppConfig, overrides: &Overrides) {
+    if let Some(listen) = &overrides.listen {
+        cfg.server.listen = listen.clone();
+    }
+    if let Some(port) = overrides.port {
+        cfg.server.port = port;
+    }
+    if let Some(data_dir) = &overrides.data_dir {
+        cfg.server.data_dir = data_dir.clone();
+    }
+    if let Some(level) = &overrides.log_level {
+        cfg.logging.level = level.clone();
+    }
+}
+
+fn default_config_path() -> PathBuf {
+    if let Ok(value) = std::env::var("FLUX_CONFIG") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    PathBuf::from("config.toml")
+}
+
 fn run_inner(cli: Cli) -> Result<()> {
+    let config_path = cli.config.clone();
     if cli.init_config {
-        if cli.config.exists() && !cli.force {
+        if config_path.exists() && !cli.force {
             return Err(FluxError::Config(format!(
                 "配置文件已存在: {}（如需覆盖请加 --force）",
-                cli.config.display()
+                config_path.display()
             )));
         }
-        let cfg = AppConfig::default();
-        if let Some(parent) = cli.config.parent() {
+        let mut cfg = AppConfig::default();
+        // 生成的配置刻意留空账号密码，首次启动会进入网页初始化向导，
+        // 由向导写入真实存储路径与管理员凭据。
+        cfg.admin.username = String::new();
+        cfg.admin.password = String::new();
+        if let Some(parent) = config_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(&cli.config, cfg.to_toml()?)?;
-        println!("已生成配置文件 {}", cli.config.display());
+        std::fs::write(&config_path, cfg.to_toml()?)?;
+        println!("已生成配置文件 {}", config_path.display());
+        println!("首次启动请打开管理后台页面完成初始化（设置存储路径与管理员账号密码）。");
         return Ok(());
     }
 
-    let mut cfg = AppConfig::load(&cli.config)?;
+    let probe = crate::server::bootstrap::probe(&config_path);
+    let mut cfg = if config_path.exists() {
+        AppConfig::load(&config_path)?
+    } else {
+        AppConfig::load_or_default(&config_path)?
+    };
     cfg.apply_env();
-    if let Some(listen) = cli.listen {
-        cfg.server.listen = listen;
-    }
-    if let Some(port) = cli.port {
-        cfg.server.port = port;
-    }
-    if let Some(data_dir) = cli.data_dir {
-        cfg.server.data_dir = data_dir;
-    }
-    if let Some(level) = cli.log_level {
-        cfg.logging.level = level;
-    }
+    let overrides = Overrides {
+        listen: cli.listen.clone(),
+        port: cli.port,
+        data_dir: cli.data_dir.clone(),
+        log_level: cli.log_level.clone(),
+    };
+    apply_overrides(&mut cfg, &overrides);
     cfg.validate()?;
 
     if cli.check_config {
-        println!("配置有效: {}", cli.config.display());
+        println!("配置有效: {}", config_path.display());
         for warning in cfg.warnings() {
             println!("警告: {warning}");
+        }
+        for reason in &probe.reasons {
+            println!("待初始化: {reason}");
         }
         return Ok(());
     }
@@ -113,6 +159,22 @@ fn run_inner(cli: Cli) -> Result<()> {
     let runtime = builder
         .build()
         .map_err(|err| FluxError::Internal(format!("创建运行时失败: {err}")))?;
+
+    if probe.needed {
+        for reason in &probe.reasons {
+            tracing::warn!("需要首次初始化: {reason}");
+        }
+        let before = cfg.data_dir();
+        cfg = runtime.block_on(crate::server::bootstrap::run(cfg, config_path, probe))?;
+        apply_overrides(&mut cfg, &overrides);
+        if cfg.data_dir() != before {
+            tracing::warn!(
+                "命令行 --data-dir 优先于初始化向导写入的路径，本次运行数据目录为 {}",
+                cfg.data_dir().display()
+            );
+        }
+        cfg.validate()?;
+    }
     runtime.block_on(crate::server::run(cfg))
 }
 
@@ -247,8 +309,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_argument_is_required() {
-        assert!(Cli::try_parse_from(["flux_drive2"]).is_err());
+    fn config_argument_falls_back_to_default_path() {
+        let cli = Cli::try_parse_from(["flux_drive2"]).unwrap();
+        assert!(!cli.config.as_os_str().is_empty());
         let cli = Cli::try_parse_from(["flux_drive2", "--config", "my.toml"]).unwrap();
         assert_eq!(cli.config, PathBuf::from("my.toml"));
     }

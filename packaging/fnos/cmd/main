@@ -21,8 +21,31 @@ fail() {
     exit 1
 }
 
-is_running() {
-    if [ ! -f "${PID_FILE}" ]; then
+# 配置缺失时生成一份最小配置，让进程能以“未初始化”状态启动，
+# 由内置的网页初始化向导收集存储路径与管理员账号密码后再写回本文件。
+ensure_config() {
+    if [ -f "${CONFIG}" ]; then
+        return 0
+    fi
+    mkdir -p "$(dirname "${CONFIG}")" "${TRIM_PKGVAR}/data/CloudNAS" 2>/dev/null || true
+    cat > "${CONFIG}" <<EOF
+# FluxDrive 配置（由启动脚本生成）
+# 首次打开应用会进入初始化向导，设置存储路径与管理员账号密码。
+[server]
+listen = "0.0.0.0"
+port = 19798
+data_dir = "${TRIM_PKGVAR}/data"
+iframe_embedding = true
+
+[mount]
+path = "${TRIM_PKGVAR}/data/CloudNAS"
+auto_mount = false
+EOF
+    chmod 600 "${CONFIG}" 2>/dev/null || true
+    log_msg "已生成默认配置 ${CONFIG}，等待初始化向导写入账号与存储路径"
+}
+
+is_running() {    if [ ! -f "${PID_FILE}" ]; then
         return 1
     fi
     local pid
@@ -39,7 +62,10 @@ start_process() {
         return 0
     fi
     if [ ! -f "${CONFIG}" ]; then
-        fail "配置文件不存在：${CONFIG}。请先在应用中完成配置或手动创建。"
+        ensure_config
+    fi
+    if [ ! -f "${CONFIG}" ]; then
+        fail "配置文件不存在且无法自动生成：${CONFIG}"
     fi
     if [ ! -f "${BIN}" ]; then
         fail "可执行文件不存在：${BIN}"

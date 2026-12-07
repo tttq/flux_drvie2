@@ -12,7 +12,7 @@ if [ ! -f "${CONFIG}" ]; then
         exit 1
     fi
     sed "s|__DATA_DIR__|${TRIM_PKGVAR}/data|g" "${TEMPLATE}" > "${CONFIG}"
-    echo "已生成 ${CONFIG}，默认账号 admin/admin，请尽快修改密码。" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    echo "已生成 ${CONFIG}；首次打开应用会进入初始化向导，设置存储路径与管理员账号密码。" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
 fi
 
 # 应用以 run-as=package 运行；安装脚本通常由 root 执行，必须把配置和数据
