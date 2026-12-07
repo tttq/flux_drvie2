@@ -339,7 +339,7 @@
       if (!(info.fields || []).length) fieldsBox.appendChild(h('div', { class: 'topcoat-empty', text: '该类型无需额外配置' }));
       if (currentProvider === 'pan115') {
         const authButton = h('button', { class: 'topcoat-button--cta', type: 'button', text: '账号/短信登录' });
-        authButton.addEventListener('click', startWebAuth);
+        authButton.addEventListener('click', function () { startWebAuth(); });
         const qrButton = h('button', { class: 'topcoat-button', type: 'button', text: '使用 115 App 扫码' });
         qrButton.addEventListener('click', startPan115Auth);
         authBox.appendChild(h('div', { class: 'flex', style: 'gap:8px;flex-wrap:wrap' }, authButton, qrButton));
@@ -347,7 +347,7 @@
       }
       if (currentProvider === 'aliyundrive_open' || currentProvider === 'baidupan') {
         const authButton = h('button', { class: 'topcoat-button--cta', type: 'button', text: '授权登录' });
-        authButton.addEventListener('click', startWebAuth);
+        authButton.addEventListener('click', function () { startWebAuth(); });
         authBox.appendChild(h('div', { class: 'flex' },
           authButton,
           h('span', { class: 'topcoat-hint', text: currentProvider === 'aliyundrive_open'
@@ -471,7 +471,7 @@
       });
     }
 
-    async function startWebAuth() {
+    async function startWebAuth(mode) {
       const external = currentProvider === 'pan115';
       // 115 官方授权页会做 frame-busting，无法嵌入 iframe；在用户点击栈里先开窗口。
       const popup = external ? window.open('about:blank', 'fluxdrive-auth-115', 'width=980,height=820') : null;
@@ -485,7 +485,8 @@
       try {
         start = await api.post('/api/storages/oauth/start', {
           provider: currentProvider,
-          storage_id: record ? record.id : undefined
+          storage_id: record ? record.id : undefined,
+          mode: mode === 'qrcode' ? 'qrcode' : undefined
         });
       } catch (err) {
         if (popup) popup.close();
@@ -662,6 +663,22 @@
         body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
           h('a', { href: start.web_url, target: '_blank', rel: 'noopener', text: '打开官方授权页面' })
         ));
+      }
+      if (start.flow === 'web_login' && currentProvider === 'aliyundrive_open') {
+        body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
+          h('button', {
+            class: 'topcoat-button',
+            type: 'button',
+            text: '官方页面没有反应？改用应用内扫码',
+            onclick: function () {
+              stop();
+              dialog.close();
+              startWebAuth('qrcode');
+            }
+          })
+        ));
+        body.appendChild(h('div', { class: 'small muted mt-8', style: 'text-align:center',
+          text: '官方登录页受浏览器跨域限制时可能无法回传凭证；备用扫码使用阿里云官方二维码接口，仍在同一个应用弹窗内完成。' }));
       }
       body.appendChild(status);
 
@@ -1167,3 +1184,4 @@
   };
   window.FluxPages.browser = openBrowser;
 })();
+
