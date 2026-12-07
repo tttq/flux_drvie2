@@ -133,7 +133,7 @@ pub(crate) fn build_webdav_only(state: ServerState) -> Router {
 
 fn api_router() -> Router<ServerState> {
     use crate::server::handlers::{
-        auth, dashboard, files, mount, oauth, setting, storage, task, webdav,
+        auth, dashboard, files, fnos, mount, oauth, setting, storage, task, webdav,
     };
     Router::new()
         .route("/auth/login", post(auth::login))
@@ -157,6 +157,7 @@ fn api_router() -> Router<ServerState> {
         .route("/files/move", post(files::move_entry))
         .route("/storages", get(storage::list).post(storage::create))
         .route("/storages/providers", get(storage::providers))
+        .route("/storages/fnos/mounts", get(fnos::mounts))
         .route("/storages/115/qrcode", post(storage::pan115_qrcode))
         .route(
             "/storages/115/qrcode/poll",

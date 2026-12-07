@@ -365,8 +365,17 @@ pub async fn complete_115(
 }
 
 fn normalize_aliyun_login_token(token: &Value) -> Result<Value, crate::utils::error::FluxError> {
-    let access = pick_string(token, &["access_token", "accessToken"]).unwrap_or_default();
-    let refresh = pick_string(token, &["refresh_token", "refreshToken"]).unwrap_or_default();
+    // 官方登录页在不同入口下会把登录结果放在 bizExt（base64 JSON）里，
+    // 而不是直接给 accessToken/refreshToken；这里统一解开再取字段。
+    let mut source = token.clone();
+    if pick_string(&source, &["refresh_token", "refreshToken"]).is_none() {
+        if let Some(raw) = pick_string(&source, &["bizExt", "biz_ext"]) {
+            source = parse_aliyun_biz(&json!({ "bizExt": raw }))
+                .map_err(crate::utils::error::FluxError::Invalid)?;
+        }
+    }
+    let access = pick_string(&source, &["access_token", "accessToken"]).unwrap_or_default();
+    let refresh = pick_string(&source, &["refresh_token", "refreshToken"]).unwrap_or_default();
     if refresh.is_empty() {
         return Err(crate::utils::error::FluxError::Invalid(
             "阿里云盘登录结果缺少 refreshToken".into(),
@@ -375,10 +384,10 @@ fn normalize_aliyun_login_token(token: &Value) -> Result<Value, crate::utils::er
     Ok(json!({
         "access_token": access,
         "refresh_token": refresh,
-        "expires_in": pick_u64(token, &["expires_in", "expiresIn"]).unwrap_or(7200),
-        "user_id": pick_string(token, &["user_id", "userId"]).unwrap_or_default(),
-        "nick_name": pick_string(token, &["nick_name", "nickName"]).unwrap_or_default(),
-        "default_drive_id": pick_string(token, &["default_drive_id", "defaultDriveId"]).unwrap_or_default(),
+        "expires_in": pick_u64(&source, &["expires_in", "expiresIn"]).unwrap_or(7200),
+        "user_id": pick_string(&source, &["user_id", "userId"]).unwrap_or_default(),
+        "nick_name": pick_string(&source, &["nick_name", "nickName"]).unwrap_or_default(),
+        "default_drive_id": pick_string(&source, &["default_drive_id", "defaultDriveId"]).unwrap_or_default(),
     }))
 }
 
@@ -1296,5 +1305,23 @@ mod tests {
         assert_eq!(token["access_token"], "a");
         assert_eq!(token["refresh_token"], "r");
         assert_eq!(token["expires_in"], 3600);
+    }
+
+    #[test]
+    fn normalizes_web_login_token_from_biz_ext() {
+        let raw = json!({
+            "pds_login_result": {
+                "accessToken": "access",
+                "refreshToken": "refresh",
+                "expiresIn": 7200,
+                "userId": "user"
+            }
+        });
+        let encoded = STANDARD.encode(serde_json::to_vec(&raw).unwrap());
+        let token =
+            normalize_aliyun_login_token(&json!({ "bizExt": encoded })).expect("biz ext token");
+        assert_eq!(token["access_token"], "access");
+        assert_eq!(token["refresh_token"], "refresh");
+        assert_eq!(token["user_id"], "user");
     }
 }

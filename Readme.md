@@ -893,6 +893,7 @@ async fn concurrent_read(
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
 - 适配要点：实现请求限流与退避重试，规避接口频率限制；网页登录得到的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
 - 隐私说明：扫码、短信验证码和账号密码都在阿里云盘官方登录页输入，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
+- 浏览器限制：父页面无法读取跨域 iframe（`passport.aliyundrive.com`）的 Cookie、localStorage 或 DOM，这是浏览器同源策略，不是配置问题。FluxDrive 通过官方页 `postMessage` 的 `loginResult`（含 `bizExt`）解析凭证；如果某些浏览器/风控场景下官方页不返回该消息，可改用“从飞牛导入”已挂载目录，或使用带 WebView 的桌面壳。
 
 ### 8.2 115 网盘
 
@@ -909,7 +910,14 @@ async fn concurrent_read(
 - 秒传：MD5 + 分片 MD5 组合校验
 - 适配要点：普通账号单连接限速，配合多线程分片读取提升速度
 
-### 8.4 扩展规范
+### 8.4 飞牛 fnOS 已挂载云盘导入
+
+- 云盘管理页提供“从飞牛导入”：读取 `/proc/self/mounts` 以及 `/vol1`～`/vol4`、`/mnt`、`/media`、`/data` 下的“远程挂载”目录，列出阿里云盘、百度网盘、115、夸克、CloudDrive、WebDAV/CIFS/NFS 等候选。
+- 导入时以 `local` 适配器接入挂载目录，FluxDrive 直接读写 fnOS 已经挂载好的路径；网盘凭证仍由 fnOS 管理，不需要在 FluxDrive 再登录一次。
+- 只支持 Linux/fnOS 服务端；Windows 开发环境会明确提示不支持。`/proc/mounts` 里的 CIFS 用户名密码会脱敏，不会传到前端。
+- 该方式导入的是“目录”，不会把 fnOS 内的网盘账号/Token 复制到 FluxDrive 数据库；删除 FluxDrive 记录也不会卸载 fnOS 挂载。
+
+### 8.5 扩展规范
 
 新增云盘仅需实现 `StorageProvider` Trait 并注册至存储管理器，上层逻辑零修改：
 

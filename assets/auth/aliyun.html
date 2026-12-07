@@ -113,10 +113,56 @@
         return '';
       }
 
-      function normalize(payload) {
-        if (payload && payload.data && typeof payload.data === 'object') {
-          payload = Object.assign({}, payload, payload.data);
+      function decodeBase64Utf8(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        var text = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+        while (text.length % 4) text += '=';
+        try {
+          var binary = atob(text);
+          var bytes = new Uint8Array(binary.length);
+          for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          return new TextDecoder('utf-8').decode(bytes);
+        } catch (_) {
+          return '';
         }
+      }
+
+      function expandPayload(payload) {
+        if (!payload || typeof payload !== 'object') return {};
+        var out = {};
+        Object.keys(payload).forEach(function (key) { out[key] = payload[key]; });
+        if (out.data && typeof out.data === 'object') {
+          Object.keys(out.data).forEach(function (key) {
+            if (out[key] === undefined) out[key] = out.data[key];
+          });
+        }
+        if (out.pds_login_result && typeof out.pds_login_result === 'object') {
+          Object.keys(out.pds_login_result).forEach(function (key) {
+            if (out[key] === undefined) out[key] = out.pds_login_result[key];
+          });
+        }
+        var encoded = pick(out, ['bizExt', 'biz_ext']);
+        if (encoded && !pick(out, ['refreshToken', 'refresh_token'])) {
+          var decoded = decodeBase64Utf8(encoded);
+          if (decoded) {
+            try {
+              var nested = JSON.parse(decoded);
+              if (nested && typeof nested === 'object') {
+                if (nested.pds_login_result && typeof nested.pds_login_result === 'object') {
+                  nested = nested.pds_login_result;
+                }
+                Object.keys(nested).forEach(function (key) {
+                  if (out[key] === undefined) out[key] = nested[key];
+                });
+              }
+            } catch (_) {}
+          }
+        }
+        return out;
+      }
+
+      function normalize(payload) {
+        payload = expandPayload(payload);
         return {
           access_token: pick(payload, ['accessToken', 'access_token']),
           refresh_token: pick(payload, ['refreshToken', 'refresh_token']),
@@ -125,6 +171,18 @@
           nick_name: pick(payload, ['nickName', 'nick_name']),
           default_drive_id: pick(payload, ['defaultDriveId', 'default_drive_id'])
         };
+      }
+
+      function notifyError(message) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({
+              action: 'fluxdrive-auth-error',
+              state: state,
+              message: message
+            }, location.origin);
+          }
+        } catch (_) {}
       }
 
       async function complete(token) {
@@ -191,9 +249,17 @@
           var token = normalize(payload);
           if (token.refresh_token) {
             complete(token);
-          } else if (payload.titleMsg) {
-            setStatus(payload.titleMsg, 'err');
+          } else {
+            var reason = '官方登录页已返回结果，但没有可用的 refreshToken。请重新登录；若仍失败，请改用扫码授权。';
+            setStatus(reason, 'err');
+            notifyError(reason);
           }
+          return;
+        }
+        if (payload.action === 'fluxdrive-auth-error') return;
+        if (payload.titleMsg) {
+          setStatus(payload.titleMsg, 'err');
+          notifyError(payload.titleMsg);
         }
       });
 

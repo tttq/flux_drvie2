@@ -30,7 +30,7 @@
     root.innerHTML = '' +
       '<div class="page-head">' +
       '  <div><h1>云盘管理</h1><p>接入阿里云盘、115、百度网盘、天翼云盘、WebDAV 或本地目录</p></div>' +
-      '  <div class="page-actions"><button class="topcoat-button" id="storageReload">刷新</button><button class="topcoat-button--cta" id="storageAdd">添加云盘</button></div>' +
+      '  <div class="page-actions"><button class="topcoat-button" id="storageReload">刷新</button><button class="topcoat-button" id="storageImportFn">从飞牛导入</button><button class="topcoat-button--cta" id="storageAdd">添加云盘</button></div>' +
       '</div>' +
       '<div id="storageNotice"></div>' +
       '<div class="table-wrap"><table class="topcoat-table">' +
@@ -126,11 +126,109 @@
       } catch (err) { ui.toast(err.message, 'error'); }
     }
 
+    async function openFnImport() {
+      let data;
+      try {
+        data = await api.get('/api/storages/fnos/mounts', { cacheTtl: 0 });
+      } catch (err) {
+        ui.toast(err.message, 'error');
+        return;
+      }
+      const items = (data && data.items) || [];
+      const list = h('div', { class: 'mt-8' });
+      const selected = new Set();
+      items.forEach(function (item) {
+        const checkbox = h('input', {
+          type: 'checkbox',
+          checked: !item.already_imported,
+          disabled: !!item.already_imported
+        });
+        checkbox.addEventListener('change', function () {
+          if (checkbox.checked) selected.add(item.path);
+          else selected.delete(item.path);
+        });
+        if (!item.already_imported) selected.add(item.path);
+        const kindLabel = {
+          aliyun: '阿里云盘',
+          baidu: '百度网盘',
+          pan115: '115 网盘',
+          quark: '夸克网盘',
+          clouddrive: 'CloudDrive',
+          network: '网络挂载',
+          fuse: 'FUSE 挂载',
+          remote: '远程挂载'
+        }[item.kind] || item.kind || '挂载目录';
+        const row = h('label', {
+          class: 'notice mt-8',
+          style: 'display:flex;gap:10px;align-items:flex-start;cursor:' + (item.already_imported ? 'default' : 'pointer')
+        },
+          checkbox,
+          h('div', null,
+            h('strong', { text: item.name || item.path }),
+            h('div', { class: 'small muted mt-8', text: kindLabel + ' · ' + item.fs_type + (item.read_only ? ' · 只读' : '') }),
+            h('div', { class: 'small mono mt-8', text: item.path }),
+            item.already_imported ? h('div', { class: 'small muted mt-8', text: '已导入，无需重复添加' }) : null
+          )
+        );
+        list.appendChild(row);
+      });
+
+      const body = h('div', null,
+        h('p', { class: 'small muted', text: '飞牛里已经挂载好的网盘/远程目录，可以直接按本地目录接入 FluxDrive，不需要再次登录网盘。凭证仍由飞牛管理。' }),
+        data && data.supported === false ? h('div', { class: 'notice notice--warning' }, h('div', { text: (data && data.message) || '当前环境不支持扫描挂载' })) : null,
+        items.length ? list : h('div', { class: 'empty-state' }, h('div', { text: '没有发现可导入的云盘挂载' }), h('div', { class: 'small mt-8', text: '请先在飞牛“文件管理 → 远程挂载”中挂载网盘，然后刷新重试。' }))
+      );
+      const status = h('div', { class: 'small muted mt-12' });
+      body.appendChild(status);
+      const dialog = ui.modal({
+        title: '从飞牛导入已挂载云盘',
+        body: body,
+        wide: true,
+        actions: [
+          { label: '取消' },
+          {
+            label: '导入选中',
+            primary: true,
+            onClick: async function () {
+              const paths = items.filter(function (item) { return selected.has(item.path); });
+              if (!paths.length) {
+                ui.toast('请先选择要导入的挂载目录', 'warning');
+                return;
+              }
+              let okCount = 0;
+              for (const item of paths) {
+                status.textContent = '正在导入 ' + (item.name || item.path) + ' …';
+                try {
+                  await api.post('/api/storages', {
+                    name: item.name || '飞牛挂载',
+                    provider: 'local',
+                    config: { path: item.path, read_only: !!item.read_only },
+                    cache_enabled: false,
+                    encrypt_enabled: false
+                  });
+                  okCount += 1;
+                } catch (err) {
+                  status.textContent = '导入 ' + (item.name || item.path) + ' 失败：' + err.message;
+                  status.style.color = '#ee1111';
+                  return;
+                }
+              }
+              dialog.close();
+              ui.toast('已导入 ' + okCount + ' 个飞牛挂载目录', 'success');
+              load();
+            }
+          }
+        ]
+      });
+    }
+
+
     root.querySelector('#storageAdd').addEventListener('click', async function () {
       const ready = await window.Flux.ensureMountConfigured();
       if (!ready) return;
       openEditor(null).then(function (changed) { if (changed) load(); });
     });
+    root.querySelector('#storageImportFn').addEventListener('click', openFnImport);
     root.querySelector('#storageReload').addEventListener('click', load);
     load();
 
