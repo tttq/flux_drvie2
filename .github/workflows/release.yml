@@ -172,5 +172,9 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/*
+          files: |
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/*.fpk
+            release-assets/SHA256SUMS
           generate_release_notes: true
