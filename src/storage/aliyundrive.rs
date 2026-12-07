@@ -26,7 +26,7 @@ const PAGE_LIMIT: u32 = 200;
 #[derive(Debug, Deserialize)]
 struct AliyunOptions {
     refresh_token: String,
-    /// 网页扫码后刚换到的 access_token；用来避免授权成功后又立刻请求中转刷新。
+    /// 官方网页登录后刚换到的 access_token；用来避免授权成功后又立刻请求中转刷新。
     #[serde(default)]
     access_token: String,
     /// 与 access_token 配套的有效期（秒）。
@@ -42,7 +42,7 @@ struct AliyunOptions {
     root: Option<String>,
     #[serde(default)]
     api_base: Option<String>,
-    /// `web` 表示使用网页扫码授权得到的 refresh_token。
+    /// `web` 表示使用官方网页登录（扫码/短信/账号密码）得到的 refresh_token。
     #[serde(default)]
     auth_mode: Option<String>,
     #[serde(default)]
@@ -86,7 +86,7 @@ impl AliyunDriveProvider {
             || (opts.client_id.trim().is_empty() && opts.client_secret.trim().is_empty());
         if !web_mode && (opts.client_id.trim().is_empty() || opts.client_secret.trim().is_empty()) {
             return Err(StorageError::Config(
-                "阿里云盘需要 client_id 与 client_secret，或使用网页扫码授权".into(),
+                "阿里云盘需要 client_id 与 client_secret，或使用官方网页登录授权".into(),
             ));
         }
         let access_token = opts.access_token;
@@ -173,7 +173,7 @@ impl AliyunDriveProvider {
         Ok(state.access_token.clone())
     }
 
-    /// 网页扫码模式：优先通过社区 token 中转换成开放平台可用的令牌；
+    /// 网页登录模式：优先通过 OpenList 在线 API 换成开放平台可用的令牌；
     /// 中转不可用时再退回官方网页刷新端点。
     async fn refresh_web(&self, refresh_token: &str) -> StorageResult<String> {
         let proxy = crate::storage::builtin_apps::aliyun_token_proxy();
@@ -191,18 +191,18 @@ impl AliyunDriveProvider {
         if let Ok(resp) = resp {
             if resp.status().is_success() {
                 if let Ok(payload) = resp.json::<RefreshResponse>().await {
-                    if let (Some(access), Some(refresh)) =
-                        (Some(payload.access_token), payload.refresh_token)
-                    {
-                        if !access.is_empty() && !refresh.is_empty() {
-                            let expires = payload.expires_in.unwrap_or(7200).max(120);
-                            let mut state = self.token.lock().expect("aliyun token poisoned");
-                            state.access_token = access;
-                            state.refresh_token = refresh;
-                            state.expires_at =
-                                Instant::now() + Duration::from_secs(expires.saturating_sub(90));
-                            return Ok(state.access_token.clone());
+                    if !payload.access_token.is_empty() {
+                        let expires = payload.expires_in.unwrap_or(7200).max(120);
+                        let mut state = self.token.lock().expect("aliyun token poisoned");
+                        state.access_token = payload.access_token;
+                        if let Some(new_refresh) = payload.refresh_token {
+                            if !new_refresh.is_empty() {
+                                state.refresh_token = new_refresh;
+                            }
                         }
+                        state.expires_at =
+                            Instant::now() + Duration::from_secs(expires.saturating_sub(90));
+                        return Ok(state.access_token.clone());
                     }
                 }
             }
@@ -211,7 +211,7 @@ impl AliyunDriveProvider {
         let resp = self
             .http
             .raw()
-            .post("https://auth.alipan.com/v2/account/token")
+            .post("https://auth.aliyundrive.com/v2/account/token")
             .json(&json!({
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
@@ -517,7 +517,11 @@ impl StorageProvider for AliyunDriveProvider {
         if state.refresh_token.is_empty() {
             None
         } else {
-            Some(json!({ "refresh_token": state.refresh_token }))
+            Some(json!({
+                "refresh_token": state.refresh_token,
+                "access_token": state.access_token,
+                "expires_in": state.expires_at.saturating_duration_since(Instant::now()).as_secs(),
+            }))
         }
     }
 

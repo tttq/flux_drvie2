@@ -780,7 +780,7 @@ impl StorageManager {
             ProviderInfo {
                 id: "aliyundrive_open",
                 label: "阿里云盘 Open",
-                description: "网页扫码授权，内置官方客户端身份，无需填写开放平台应用参数",
+                description: "官方登录页授权，支持扫码/短信/账号密码，无需填写开放平台应用参数",
                 fields: vec![text(
                     "drive_id",
                     "Drive ID（可选）",

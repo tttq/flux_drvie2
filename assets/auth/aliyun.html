@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>阿里云盘授权登录 - FluxDrive</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #1f2937;
+      background: #f6f7f9;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; padding: 18px 18px 24px; }
+    .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+    h1 { margin: 0 0 4px; font-size: 18px; line-height: 1.35; }
+    .sub { margin: 0; color: #667085; font-size: 13px; }
+    .brand { flex: none; font-weight: 700; color: #2563eb; letter-spacing: .2px; }
+    .card {
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, .06);
+    }
+    iframe {
+      display: block;
+      width: 100%;
+      height: 380px;
+      border: 0;
+      background: #fff;
+    }
+    .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-top: 1px solid #eef0f3; background: #fbfcfd; }
+    .status { color: #667085; font-size: 13px; }
+    .status.ok { color: #15803d; }
+    .status.err { color: #b42318; }
+    button {
+      appearance: none; border: 1px solid #d0d5dd; background: #fff; color: #344054;
+      border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer;
+    }
+    button:hover { background: #f9fafb; }
+    .hint { margin: 12px 2px 0; color: #667085; font-size: 12px; }
+    .danger { color: #b42318; }
+    @media (max-width: 560px) {
+      .wrap { padding: 12px; }
+      iframe { height: 600px; }
+      .head { flex-direction: column; gap: 6px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="head">
+      <div>
+        <h1>阿里云盘授权登录</h1>
+        <p class="sub">支持扫码、短信验证码、账号密码三种方式，登录信息只在官方页面输入。</p>
+      </div>
+      <div class="brand">FluxDrive</div>
+    </div>
+    <section class="card">
+      <iframe id="login-frame" title="阿里云盘官方登录" allow="clipboard-read; clipboard-write"></iframe>
+      <div class="bar">
+        <span id="status" class="status">等待在官方页面完成登录…</span>
+        <button id="reload" type="button">重新加载</button>
+      </div>
+    </section>
+    <p class="hint">登录成功后窗口会自动关闭；凭证会回写到 FluxDrive，不保存账号密码。</p>
+  </main>
+
+  <script>
+    (function () {
+      var state = new URLSearchParams(location.search).get('state') || '';
+      var frame = document.getElementById('login-frame');
+      var statusEl = document.getElementById('status');
+      var reload = document.getElementById('reload');
+      var official = 'https://passport.aliyundrive.com/mini_login.htm?lang=zh_cn&appName=aliyun_drive&appEntrance=web&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false';
+      var completed = false;
+
+      function setStatus(text, kind) {
+        statusEl.textContent = text;
+        statusEl.className = 'status' + (kind ? ' ' + kind : '');
+      }
+
+      function loadOfficial() {
+        frame.src = official + '&rnd=' + Date.now();
+      }
+
+      function parseMessage(raw) {
+        if (raw && typeof raw === 'object') return raw;
+        if (typeof raw !== 'string') return null;
+        var text = raw;
+        try { text = decodeURIComponent(text); } catch (_) {}
+        try { return JSON.parse(text); } catch (_) { return null; }
+      }
+
+      function pick(obj, keys) {
+        for (var i = 0; i < keys.length; i++) {
+          var value = obj && obj[keys[i]];
+          if (typeof value === 'string' && value) return value;
+          if (typeof value === 'number') return value;
+        }
+        return '';
+      }
+
+      function normalize(payload) {
+        if (payload && payload.data && typeof payload.data === 'object') {
+          payload = Object.assign({}, payload, payload.data);
+        }
+        return {
+          access_token: pick(payload, ['accessToken', 'access_token']),
+          refresh_token: pick(payload, ['refreshToken', 'refresh_token']),
+          expires_in: pick(payload, ['expiresIn', 'expires_in']) || 7200,
+          user_id: pick(payload, ['userId', 'user_id']),
+          nick_name: pick(payload, ['nickName', 'nick_name']),
+          default_drive_id: pick(payload, ['defaultDriveId', 'default_drive_id'])
+        };
+      }
+
+      async function complete(token) {
+        if (completed) return;
+        if (!token.refresh_token) {
+          setStatus('登录结果缺少刷新令牌，请重新登录。', 'err');
+          return;
+        }
+        if (!state) {
+          setStatus('缺少授权会话参数，请从 FluxDrive 重新打开。', 'err');
+          return;
+        }
+        var authToken = localStorage.getItem('flux_token') || '';
+        if (!authToken) {
+          setStatus('当前窗口没有登录 FluxDrive，请从管理页重新打开。', 'err');
+          return;
+        }
+        completed = true;
+        setStatus('已获取登录凭证，正在写回 FluxDrive…');
+        try {
+          // 官方登录页有时会在 postMessage 后立刻跳转；先把令牌交给管理页，
+          // 即使当前窗口被导航也能继续完成回写。
+          if (window.opener) {
+            window.opener.postMessage({ action: 'fluxdrive-auth-token', state: state, token: token }, location.origin);
+          }
+        } catch (_) {}
+        try {
+          var resp = await fetch('/api/storages/oauth/complete', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + authToken
+            },
+            body: JSON.stringify({ state: state, token: token })
+          });
+          var body = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            throw new Error((body && body.error && body.error.message) || ('HTTP ' + resp.status));
+          }
+          setStatus('授权成功，窗口即将关闭。', 'ok');
+          try {
+            if (window.opener) {
+              window.opener.postMessage({ action: 'fluxdrive-auth-complete', state: state }, location.origin);
+            }
+          } catch (_) {}
+          setTimeout(function () { window.close(); }, 1000);
+        } catch (err) {
+          completed = false;
+          setStatus('写回失败：' + (err && err.message ? err.message : err), 'err');
+        }
+      }
+
+      window.addEventListener('message', function (event) {
+        if (!/^https:\/\/(passport|www|auth)\.aliyundrive\.com$/.test(event.origin)) return;
+        var payload = parseMessage(event.data);
+        if (!payload) return;
+        if (payload.action === 'resizeIframe') {
+          var height = Number(payload.height) || 380;
+          frame.style.height = Math.max(340, Math.min(height + 24, 900)) + 'px';
+          return;
+        }
+        if (payload.action === 'loginResult') {
+          var token = normalize(payload);
+          if (token.refresh_token) {
+            complete(token);
+          } else if (payload.titleMsg) {
+            setStatus(payload.titleMsg, 'err');
+          }
+        }
+      });
+
+      reload.addEventListener('click', function () {
+        completed = false;
+        setStatus('等待在官方页面完成登录…');
+        loadOfficial();
+      });
+
+      loadOfficial();
+    })();
+  </script>
+</body>
+</html>

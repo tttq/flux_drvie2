@@ -160,6 +160,7 @@ fn api_router() -> Router<ServerState> {
         .route("/storages/folders", post(storage::cloud_folders))
         .route("/storages/oauth/start", post(oauth::start))
         .route("/storages/oauth/result", get(oauth::result))
+        .route("/storages/oauth/complete", post(oauth::complete))
         .route(
             "/storages/{id}",
             get(storage::get_one)

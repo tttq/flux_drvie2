@@ -122,10 +122,10 @@ root_path = "/"
 cache_enabled = true
 encrypt_enabled = true
 enabled = true
-# 推荐先在 Web 界面点击“授权登录”扫码，refresh_token 会自动写入；
-# 也可以手工填入已有的 refresh_token。
+# 推荐先在 Web 界面点击“授权登录”，在官方登录页用扫码/短信/账号密码完成登录，
+# refresh_token / access_token 会自动写入；也可以手工填入已有令牌。
 refresh_token = "your_refresh_token"
-# auth_mode = "web"   # 扫码授权时自动写入，无需手工配置
+# auth_mode = "web"   # 网页授权时自动写入，无需手工配置
 # drive_id = ""
 
 [[storages]]

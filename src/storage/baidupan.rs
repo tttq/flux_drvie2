@@ -35,6 +35,8 @@ struct BaiduOptions {
     #[serde(default)]
     access_token: String,
     #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
     root: Option<String>,
     #[serde(default)]
     read_only: bool,
@@ -89,7 +91,7 @@ impl BaiduPanProvider {
         let expires = if opts.access_token.is_empty() {
             Instant::now()
         } else {
-            Instant::now() + Duration::from_secs(3600)
+            Instant::now() + Duration::from_secs(opts.expires_in.unwrap_or(3600).max(300))
         };
         Ok(Self {
             id: id.into(),
@@ -451,7 +453,11 @@ impl StorageProvider for BaiduPanProvider {
         if state.refresh_token.is_empty() {
             None
         } else {
-            Some(serde_json::json!({ "refresh_token": state.refresh_token }))
+            Some(serde_json::json!({
+                "refresh_token": state.refresh_token,
+                "access_token": state.access_token,
+                "expires_in": state.expires_at.saturating_duration_since(Instant::now()).as_secs(),
+            }))
         }
     }
 

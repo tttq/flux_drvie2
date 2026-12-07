@@ -253,11 +253,11 @@
         authBox.appendChild(h('div', { class: 'flex' },
           authButton,
           h('span', { class: 'topcoat-hint', text: currentProvider === 'aliyundrive_open'
-            ? '点击后弹出阿里云盘官方扫码页，用 App 扫码并确认，凭证会自动写回。无需登记开放平台应用。'
+            ? '点击后在弹窗中使用扫码、短信验证码或账号密码登录，凭证会自动写回。无需登记开放平台应用。'
             : '点击后弹出百度官方设备授权页，输入验证码并确认，凭证会自动写回。无需登记开放平台应用。' })
         ));
         if (currentProvider === 'aliyundrive_open') {
-          authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '扫码授权在阿里云盘官方页面完成；令牌刷新由 OpenList 社区在线 API 协助，可用 FLUXDRIVE_ALIYUN_TOKEN_PROXY 替换为自建服务。' }));
+          authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '登录在阿里云盘官方页面完成（扫码/短信/账号密码均可）；令牌刷新由 OpenList 社区在线 API 协助，可用 FLUXDRIVE_ALIYUN_TOKEN_PROXY 替换为自建服务。' }));
         }
       }
     }
@@ -387,7 +387,7 @@
         ui.toast(err.message, 'error');
         return;
       }
-      if (popup && start.web_url) popup.location.href = start.web_url;
+      if (popup && (start.auth_url || start.web_url)) popup.location.href = start.auth_url || start.web_url;
       else if (popup) popup.close();
 
       const status = h('div', { class: 'small mt-12', style: 'text-align:center;color:#666', text: start.message || '等待授权…' });
@@ -400,6 +400,18 @@
           )
         )
       );
+
+      if (start.flow === 'web_login') {
+        body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
+          h('div', { class: 'small muted', text: '阿里云盘官方登录页支持以下方式' }),
+          h('div', { class: 'mt-8', style: 'display:flex;gap:8px;justify-content:center;flex-wrap:wrap' },
+            h('span', { class: 'topcoat-badge', text: '扫码登录' }),
+            h('span', { class: 'topcoat-badge', text: '短信验证码' }),
+            h('span', { class: 'topcoat-badge', text: '账号密码' })
+          ),
+          h('div', { class: 'small muted mt-12', text: '请在弹出的官方登录窗口中完成登录，本窗口会自动检测结果。' })
+        ));
+      }
 
       if (start.qr_svg) {
         const qr = h('div', {
@@ -425,27 +437,51 @@
           text: start.user_code
         }));
       }
-      if (start.web_url) {
+      if (start.auth_url || start.web_url) {
         body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
-          h('a', { href: start.web_url, target: '_blank', rel: 'noopener', text: popup ? '没有看到弹窗？点此重新打开官方页面' : '打开官方授权页面' })
+          h('a', {
+            href: start.auth_url || start.web_url,
+            target: '_blank',
+            rel: 'noopener',
+            text: popup ? '没有看到弹窗？点此重新打开登录窗口' : '打开官方登录窗口'
+          })
         ));
       }
       body.appendChild(status);
 
       const dialog = ui.modal({
-        title: currentProvider === 'baidupan' ? '百度网盘设备授权' : '阿里云盘扫码授权',
+        title: currentProvider === 'baidupan'
+          ? '百度网盘设备授权'
+          : (start.flow === 'web_login' ? '阿里云盘官方登录' : '阿里云盘扫码授权'),
         body: body,
         actions: [{ label: '取消' }]
       });
       let stopped = false;
       let attempts = 0;
       let timer = null;
+      let authMessageHandler = null;
       const maxAttempts = Math.max(30, Math.ceil((start.expires_in || 300) / Math.max(2, start.poll_interval || 2)));
       function stop() {
         stopped = true;
         if (timer) window.clearInterval(timer);
         timer = null;
+        if (authMessageHandler) {
+          window.removeEventListener('message', authMessageHandler);
+          authMessageHandler = null;
+        }
       }
+      async function onAuthMessage(event) {
+        if (event.origin !== window.location.origin) return;
+        const data = event.data || {};
+        if (data.action !== 'fluxdrive-auth-token' || data.state !== start.state || !data.token) return;
+        try {
+          await api.post('/api/storages/oauth/complete', { state: start.state, token: data.token });
+        } catch (_) {
+          // 登录页自己也会调用 complete；这里只是防止它被跳转打断。
+        }
+      }
+      authMessageHandler = onAuthMessage;
+      window.addEventListener('message', authMessageHandler);
       async function tick() {
         if (stopped) return;
         attempts += 1;
@@ -492,7 +528,9 @@
             status.textContent = '已扫码，请在手机上确认登录…';
             status.style.color = '#007a00';
           } else {
-            status.textContent = currentProvider === 'baidupan' ? '等待你在官方页面完成授权…' : '等待扫码…';
+            status.textContent = currentProvider === 'baidupan'
+              ? '等待你在官方页面完成授权…'
+              : (start.flow === 'web_login' ? '等待你在官方登录页完成登录…' : '等待扫码…');
           }
         } catch (err) {
           status.textContent = '查询授权结果失败：' + err.message;

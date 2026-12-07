@@ -1,6 +1,7 @@
 //! 飞牛式网页/扫码授权：用户只看到“授权登录”，不再填写开放平台应用参数。
 //!
-//! - 阿里云盘：官方网页扫码登录，服务端确认后换到 access/refresh token；
+//! - 阿里云盘：内嵌官方登录页（扫码、短信、账号密码三种方式都可用），
+//!   登录页通过 postMessage 回传令牌；也保留二维码接口作为兜底；
 //! - 百度网盘：官方设备码授权，用户打开官方页面输入验证码；
 //! - 115 网盘：仍走已有的设备码 + PKCE 扫码流程（见 `storage::pan115_auth`）。
 //!
@@ -12,7 +13,10 @@ use crate::server::ServerState;
 use crate::storage::builtin_apps;
 use axum::extract::{Query, State};
 use axum::Json;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::Deserialize;
@@ -25,11 +29,14 @@ const ALIYUN_QR_GENERATE: &str = "https://passport.aliyundrive.com/newlogin/qrco
 const ALIYUN_QR_QUERY: &str = "https://passport.aliyundrive.com/newlogin/qrcode/query.do";
 const ALIYUN_TOKEN_LOGIN: &str = "https://auth.aliyundrive.com/v2/oauth/token_login";
 const ALIYUN_TOKEN_GET: &str = "https://api.aliyundrive.com/token/get";
+const ALIYUN_WEB_LOGIN: &str = "https://passport.aliyundrive.com/mini_login.htm?lang=zh_cn&appName=aliyun_drive&appEntrance=web&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false";
 const BAIDU_DEVICE_CODE: &str = "https://openapi.baidu.com/oauth/2.0/device/code";
 const BAIDU_TOKEN: &str = "https://openapi.baidu.com/oauth/2.0/token";
 
 #[derive(Clone)]
 enum AuthFlow {
+    /// 官方登录页 iframe 流程：登录结果由 `/oauth/complete` 回写。
+    AliyunWeb,
     AliyunQr {
         t: i64,
         ck: String,
@@ -50,6 +57,8 @@ pub struct PendingAuth {
     status: String,
     result: Option<Value>,
     error: Option<String>,
+    /// 已有云盘是否已经在本次会话中写回凭证，避免重复刷新。
+    applied: bool,
     created_at: Instant,
     polling: bool,
 }
@@ -61,11 +70,20 @@ pub struct StartInput {
     pub provider: String,
     /// 编辑已有云盘时传入，授权成功后直接写入该云盘配置。
     pub storage_id: Option<String>,
+    /// `web`（默认，官方登录页）或 `qrcode`（二维码兜底）。
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ResultQuery {
     pub state: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteInput {
+    pub state: String,
+    pub token: Value,
 }
 
 fn normalize_provider(value: &str) -> Option<&'static str> {
@@ -116,8 +134,23 @@ pub async fn start(
     };
 
     let session_id = uuid::Uuid::new_v4().to_string();
+    let mode = input
+        .mode
+        .as_deref()
+        .unwrap_or("web")
+        .trim()
+        .to_ascii_lowercase();
     let (flow, payload) = if provider == "aliyundrive_open" {
-        start_aliyun(&state, &session_id).await?
+        if mode == "qrcode" {
+            start_aliyun(&state, &session_id).await?
+        } else if mode == "web" {
+            start_aliyun_web(&session_id)
+        } else {
+            return Err(crate::utils::error::FluxError::Invalid(
+                "不支持的授权模式，可选 web 或 qrcode".into(),
+            )
+            .into());
+        }
     } else {
         start_baidu(&state, &session_id).await?
     };
@@ -134,6 +167,7 @@ pub async fn start(
             status: "waiting".into(),
             result: None,
             error: None,
+            applied: false,
             created_at: now,
             polling: false,
         },
@@ -144,6 +178,86 @@ pub async fn start(
     payload["provider"] = json!(provider);
     payload["state"] = json!(session_id);
     ok(payload)
+}
+
+fn start_aliyun_web(session_id: &str) -> (AuthFlow, Value) {
+    (
+        AuthFlow::AliyunWeb,
+        json!({
+            "flow": "web_login",
+            "auth_url": format!("/auth/aliyun.html?state={session_id}"),
+            "web_url": ALIYUN_WEB_LOGIN,
+            "expires_in": 600,
+            "poll_interval": 2,
+            "login_methods": ["qrcode", "sms", "password"],
+            "message": "请在弹窗中使用扫码、短信验证码或账号密码登录",
+        }),
+    )
+}
+
+/// 官方登录页通过 postMessage 拿到 token 后回写到这里。
+pub async fn complete(
+    State(state): State<ServerState>,
+    _auth: AuthUser,
+    Json(input): Json<CompleteInput>,
+) -> ApiResult<Value> {
+    let token = normalize_aliyun_login_token(&input.token)?;
+    let mut pending = state.oauth_pending.lock().expect("oauth pending poisoned");
+    let Some(item) = pending.get_mut(&input.state) else {
+        return Err(
+            crate::utils::error::FluxError::NotFound("授权会话不存在或已过期".into()).into(),
+        );
+    };
+    if item.provider != "aliyundrive_open" {
+        return Err(
+            crate::utils::error::FluxError::Invalid("该授权会话不是阿里云盘类型".into()).into(),
+        );
+    }
+    if item.created_at.elapsed() > Duration::from_secs(15 * 60) {
+        return Err(
+            crate::utils::error::FluxError::NotFound("授权会话已过期，请重新发起".into()).into(),
+        );
+    }
+    item.status = "ok".into();
+    item.result = Some(token);
+    item.error = None;
+    ok(json!({ "status": "ok" }))
+}
+
+fn normalize_aliyun_login_token(token: &Value) -> Result<Value, crate::utils::error::FluxError> {
+    let access = pick_string(token, &["access_token", "accessToken"]).unwrap_or_default();
+    let refresh = pick_string(token, &["refresh_token", "refreshToken"]).unwrap_or_default();
+    if refresh.is_empty() {
+        return Err(crate::utils::error::FluxError::Invalid(
+            "阿里云盘登录结果缺少 refreshToken".into(),
+        ));
+    }
+    Ok(json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": pick_u64(token, &["expires_in", "expiresIn"]).unwrap_or(7200),
+        "user_id": pick_string(token, &["user_id", "userId"]).unwrap_or_default(),
+        "nick_name": pick_string(token, &["nick_name", "nickName"]).unwrap_or_default(),
+        "default_drive_id": pick_string(token, &["default_drive_id", "defaultDriveId"]).unwrap_or_default(),
+    }))
+}
+
+fn pick_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn pick_u64(value: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(|item| item.as_u64().or_else(|| item.as_str()?.parse().ok()))
+    })
 }
 
 async fn start_aliyun(
@@ -330,6 +444,7 @@ pub async fn result(
             item.status.clone(),
             item.result.clone(),
             item.error.clone(),
+            item.applied,
         )
     };
 
@@ -338,8 +453,41 @@ pub async fn result(
         return ok(json!({ "status": "error", "message": error }));
     }
     if let Some(token) = snapshot.4 {
+        let mut saved = snapshot.6;
+        let mut save_error = None;
+        if !saved {
+            if let Some(storage_id) = snapshot.2.as_deref() {
+                let patch = credential_patch(&snapshot.0, &token);
+                match state
+                    .storages
+                    .apply_credentials(&state.db, storage_id, patch)
+                    .await
+                {
+                    Ok(_) => {
+                        saved = true;
+                        mark_applied(&state, &query.state);
+                    }
+                    Err(err) => {
+                        save_error = Some(format!("授权成功，但保存凭证失败: {err}"));
+                    }
+                }
+            }
+        }
         finish_poll(&state, &query.state);
-        return ok(json!({ "status": "ok", "token": token }));
+        if let Some(message) = save_error {
+            return ok(json!({
+                "status": "error",
+                "message": message,
+                "token": token,
+                "config_patch": credential_patch(&snapshot.0, &token),
+            }));
+        }
+        return ok(json!({
+            "status": "ok",
+            "token": token,
+            "saved": saved,
+            "config_patch": credential_patch(&snapshot.0, &token),
+        }));
     }
 
     let outcome = poll_flow(&state, &snapshot.0, &snapshot.1).await;
@@ -382,6 +530,7 @@ pub async fn result(
             item.status = next_status.clone();
             item.result = token.clone();
             item.error = error.clone();
+            item.applied = saved;
         }
     }
 
@@ -413,6 +562,17 @@ fn finish_poll(state: &ServerState, session: &str) {
     }
 }
 
+fn mark_applied(state: &ServerState, session: &str) {
+    if let Some(item) = state
+        .oauth_pending
+        .lock()
+        .expect("oauth pending poisoned")
+        .get_mut(session)
+    {
+        item.applied = true;
+    }
+}
+
 enum PollOutcome {
     Pending(String),
     Scanned,
@@ -425,6 +585,7 @@ async fn poll_flow(
     flow: &AuthFlow,
 ) -> Result<PollOutcome, String> {
     match (provider, flow) {
+        ("aliyundrive_open", AuthFlow::AliyunWeb) => Ok(PollOutcome::Pending("waiting".into())),
         ("aliyundrive_open", AuthFlow::AliyunQr { t, ck, .. }) => poll_aliyun(state, *t, ck).await,
         ("baidupan", AuthFlow::BaiduDevice { .. }) => poll_baidu(state, flow).await,
         _ => Err("授权会话类型不匹配，请重新发起".into()),
@@ -501,15 +662,156 @@ fn parse_aliyun_biz(data: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "阿里云盘登录结果缺少 bizExt".to_string())?;
-    let decoded = STANDARD
-        .decode(raw)
-        .map_err(|err| format!("阿里云盘登录结果解码失败: {err}"))?;
-    let value: Value = serde_json::from_slice(&decoded)
-        .map_err(|err| format!("阿里云盘登录结果不是有效 JSON: {err}"))?;
-    value
-        .pointer("/pds_login_result")
-        .cloned()
-        .ok_or_else(|| "阿里云盘登录结果缺少 pds_login_result".to_string())
+    let decoded = decode_biz_ext(raw)?;
+    let text = String::from_utf8_lossy(&decoded);
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(first_err) => {
+            // 阿里云偶尔会在昵称等字段里塞入孤立代理项（lone surrogate），
+            // serde_json 会拒绝整段 JSON；替换后再试一次。
+            let sanitized = sanitize_lone_surrogates(&text);
+            match serde_json::from_str(&sanitized) {
+                Ok(value) => value,
+                Err(_) => extract_aliyun_login_fields(&text)
+                    .ok_or_else(|| format!("阿里云盘登录结果不是有效 JSON: {first_err}"))?,
+            }
+        }
+    };
+    if let Some(login) = value.pointer("/pds_login_result") {
+        return Ok(login.clone());
+    }
+    if value.get("accessToken").is_some() || value.get("access_token").is_some() {
+        return Ok(value);
+    }
+    Err("阿里云盘登录结果缺少 pds_login_result".to_string())
+}
+
+fn decode_biz_ext(raw: &str) -> Result<Vec<u8>, String> {
+    for engine in [&STANDARD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(raw) {
+            return Ok(bytes);
+        }
+    }
+    Err("阿里云盘登录结果解码失败".to_string())
+}
+
+/// 把孤立 UTF-16 代理项转成 U+FFFD，保留合法的代理对。
+fn sanitize_lone_surrogates(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_string {
+            out.push(ch);
+            if ch == '"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == 'u' && i + 5 < chars.len() {
+                let hex: String = chars[i + 2..i + 6].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let has_pair = i + 11 < chars.len()
+                            && chars[i + 6] == '\\'
+                            && chars[i + 7] == 'u'
+                            && u32::from_str_radix(
+                                &chars[i + 8..i + 12].iter().collect::<String>(),
+                                16,
+                            )
+                            .map(|low| (0xDC00..=0xDFFF).contains(&low))
+                            .unwrap_or(false);
+                        if has_pair {
+                            out.push_str(&chars[i..i + 12].iter().collect::<String>());
+                            i += 12;
+                        } else {
+                            out.push_str("\\uFFFD");
+                            i += 6;
+                        }
+                        continue;
+                    }
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        out.push_str("\\uFFFD");
+                        i += 6;
+                        continue;
+                    }
+                    out.push_str(&chars[i..i + 6].iter().collect::<String>());
+                    i += 6;
+                    continue;
+                }
+                out.push_str("\\uFFFD");
+                i += 6;
+                continue;
+            }
+            out.push(ch);
+            if i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '"' {
+            in_string = false;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn extract_aliyun_login_fields(text: &str) -> Option<Value> {
+    let access = extract_json_string(text, "accessToken")?;
+    let refresh = extract_json_string(text, "refreshToken")?;
+    if access.is_empty() || refresh.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "accessToken": access,
+        "refreshToken": refresh,
+        "expiresIn": extract_json_u64(text, "expiresIn"),
+        "userId": extract_json_string(text, "userId"),
+        "nickName": extract_json_string(text, "nickName"),
+        "defaultDriveId": extract_json_string(text, "defaultDriveId"),
+    }))
+}
+
+fn extract_json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (index, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(rest[..index].to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_json_u64(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let colon = rest.find(':')?;
+    let digits: String = rest[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 async fn exchange_aliyun(
@@ -743,5 +1045,44 @@ mod tests {
         let parsed = parse_aliyun_biz(&data).expect("biz ext");
         assert_eq!(parsed["accessToken"], "access");
         assert_eq!(parsed["refreshToken"], "refresh");
+    }
+
+    #[test]
+    fn parses_aliyun_biz_ext_with_lone_surrogate() {
+        // 昵称里带孤立代理项时，serde_json 会拒绝整段 JSON；解析器应能清洗后继续。
+        let raw = r#"{"pds_login_result":{"accessToken":"access","refreshToken":"refresh","expiresIn":7200,"nickName":"\ud800"}}"#;
+        let encoded = STANDARD.encode(raw.as_bytes());
+        let data = json!({ "bizExt": encoded });
+        let parsed = parse_aliyun_biz(&data).expect("biz ext with lone surrogate");
+        assert_eq!(parsed["accessToken"], "access");
+        assert_eq!(parsed["refreshToken"], "refresh");
+    }
+
+    #[test]
+    fn parses_aliyun_biz_ext_with_invalid_utf8_fields() {
+        let mut raw = br#"{"pds_login_result":{"accessToken":"access","refreshToken":"refresh","nickName":"X"}}"#.to_vec();
+        let pos = raw
+            .iter()
+            .position(|byte| *byte == b'X')
+            .expect("placeholder");
+        raw[pos] = 0xFF;
+        let encoded = STANDARD.encode(raw);
+        let data = json!({ "bizExt": encoded });
+        let parsed = parse_aliyun_biz(&data).expect("biz ext");
+        assert_eq!(parsed["accessToken"], "access");
+        assert_eq!(parsed["refreshToken"], "refresh");
+    }
+
+    #[test]
+    fn normalizes_web_login_token() {
+        let token = normalize_aliyun_login_token(&json!({
+            "accessToken": "a",
+            "refreshToken": "r",
+            "expiresIn": 3600
+        }))
+        .expect("token");
+        assert_eq!(token["access_token"], "a");
+        assert_eq!(token["refresh_token"], "r");
+        assert_eq!(token["expires_in"], 3600);
     }
 }

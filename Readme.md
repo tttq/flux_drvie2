@@ -73,7 +73,7 @@
 
 #### 场景2：可视化配置（Topcoat 后台添加阿里云盘）
 
-1. 用户在 Topcoat 管理界面选择云盘类型，点击“授权登录”并在官方页面扫码/输入设备码确认
+1. 用户在 Topcoat 管理界面选择云盘类型，点击“授权登录”并在官方页面选择扫码、短信验证码或账号密码完成登录
 2. 前端通过 REST API 将请求发送至 axum 后端
 3. 后端调用云盘适配层完成授权校验，生成云盘实例
 4. 实例注册至存储管理器，同步更新元数据缓存与挂载配置
@@ -887,12 +887,12 @@ async fn concurrent_read(
 
 ### 8.1 阿里云盘 Open
 
-- 授权：网页扫码授权。点击“授权登录”后弹出阿里云盘官方扫码页，用 App 扫码并确认；服务端自动换 token 并写回，不再要求用户填写开放平台 Client ID / Client Secret / 回调地址
+- 授权：官方登录页授权。点击“授权登录”后弹出阿里云盘官方登录页，支持扫码、短信验证码、账号密码三种方式；登录页把凭证回传给 FluxDrive 后自动写回，不再要求用户填写开放平台 Client ID / Client Secret / 回调地址
 - 续期：后台每 5 分钟检查，令牌剩余不足 15 分钟时自动刷新；失败写入 `last_error`
 - 核心能力：官方开放 API，支持完整文件操作、分片上传、范围下载
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
-- 适配要点：实现请求限流与退避重试，规避接口频率限制；网页扫码模式的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
-- 隐私说明：扫码与授权都在阿里云盘官方页面完成，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
+- 适配要点：实现请求限流与退避重试，规避接口频率限制；网页登录得到的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
+- 隐私说明：扫码、短信验证码和账号密码都在阿里云盘官方登录页输入，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
 
 ### 8.2 115 网盘
 
@@ -1052,7 +1052,7 @@ encrypt_enabled = true
 - 目录预加载默认 10 层（1-64 可配置），超过深度按需加载。
 - 文件名与内容加密默认开启；首次启动自动生成随机 `security.encrypt_password`，保存到数据库与 `data_dir/security.encrypt_password`（Unix 0600）。关闭加密只影响后续写入/新挂载，已有加密数据仍用原密钥读取。
 - 每个挂载路径独立保存 `root_path`（云盘内置根目录）、`cache_enabled`、`encrypt_enabled`；同一云盘可添加多条挂载记录。
-- 阿里云盘/百度网盘使用各自官方 OAuth 登录页，115 使用自带扫码登录；授权成功后凭证自动回写。后台每 5 分钟检查一次，临近到期（15 分钟内）自动续期，失败会写入 `last_error` 并在云盘列表提示。
+- 阿里云盘使用官方登录页（扫码/短信/账号密码），百度网盘使用官方设备码页，115 使用自带扫码登录；授权成功后凭证自动回写。后台每 5 分钟检查一次，临近到期（15 分钟内）自动续期，失败会写入 `last_error` 并在云盘列表提示。
 - 嵌入 iframe：在配置中开启 `server.iframe_embedding = true`，服务端会发送
   `Content-Security-Policy: frame-ancestors ...`，允许内部面板嵌入；默认关闭以防点击劫持。
 
