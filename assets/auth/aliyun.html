@@ -14,8 +14,8 @@
       color: #1f2937;
       background: #f6f7f9;
     }
-    .wrap { max-width: 720px; margin: 0 auto; padding: 18px 18px 24px; }
-    .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 18px 18px 24px; }
+    .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
     h1 { margin: 0 0 4px; font-size: 18px; line-height: 1.35; }
     .sub { margin: 0; color: #667085; font-size: 13px; }
     .brand { flex: none; font-weight: 700; color: #2563eb; letter-spacing: .2px; }
@@ -29,11 +29,11 @@
     iframe {
       display: block;
       width: 100%;
-      height: 380px;
+      height: 460px;
       border: 0;
       background: #fff;
     }
-    .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-top: 1px solid #eef0f3; background: #fbfcfd; }
+    .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 14px; border-top: 1px solid #eef0f3; background: #fbfcfd; }
     .status { color: #667085; font-size: 13px; }
     .status.ok { color: #15803d; }
     .status.err { color: #b42318; }
@@ -42,18 +42,28 @@
       border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer;
     }
     button:hover { background: #f9fafb; }
-    .hint { margin: 12px 2px 0; color: #667085; font-size: 12px; }
+    button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    button.primary:hover { background: #1d4ed8; }
+    .steps { margin: 12px 2px 8px; color: #475467; font-size: 13px; }
+    .steps b { color: #1f2937; }
+    .token-box { display: flex; gap: 8px; align-items: flex-start; }
+    textarea {
+      flex: 1; min-height: 74px; resize: vertical; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid #d0d5dd; border-radius: 8px; padding: 8px 10px; color: #1f2937; background: #fff;
+    }
+    .hint { margin: 10px 2px 0; color: #667085; font-size: 12px; }
     .danger { color: #b42318; }
     body.embed { background: #fff; }
     body.embed .wrap { max-width: none; padding: 0; }
     body.embed .head, body.embed .hint { display: none; }
     body.embed .card { border: 0; border-radius: 0; box-shadow: none; }
-    body.embed iframe { height: 440px; }
+    body.embed iframe { height: 430px; }
     body.embed .bar { padding: 8px 12px; }
     @media (max-width: 560px) {
       .wrap { padding: 12px; }
-      iframe { height: 600px; }
+      iframe { height: 520px; }
       .head { flex-direction: column; gap: 6px; }
+      .token-box { flex-direction: column; }
     }
   </style>
 </head>
@@ -62,18 +72,24 @@
     <div class="head">
       <div>
         <h1>阿里云盘授权登录</h1>
-        <p class="sub">支持扫码、短信验证码、账号密码三种方式，登录信息只在官方页面输入。</p>
+        <p class="sub">在下方 OpenList 授权页完成登录后，把页面给出的 refresh_token 粘贴到输入框。</p>
       </div>
       <div class="brand">FluxDrive</div>
     </div>
     <section class="card">
-      <iframe id="login-frame" title="阿里云盘官方登录" allow="clipboard-read; clipboard-write"></iframe>
+      <iframe id="login-frame" title="OpenList 阿里云盘授权" allow="clipboard-read; clipboard-write"></iframe>
       <div class="bar">
-        <span id="status" class="status">等待在官方页面完成登录…</span>
-        <button id="reload" type="button">重新加载</button>
+        <span id="status" class="status">等待授权…</span>
+        <button id="reload" type="button">重新加载授权页</button>
       </div>
     </section>
-    <p class="hint">登录成功后窗口会自动关闭；凭证会回写到 FluxDrive，不保存账号密码。</p>
+    <p class="steps"><b>操作步骤：</b>① 在上方页面选择「阿里云盘 - 验证登录」→ 点击「获取 Token」；② 在跳出的阿里页面扫码/账号密码登录并勾选「资源库」后允许；③ 页面显示 Access Token / Refresh Token 后，复制 <b>Refresh Token</b>；④ 粘贴到下面输入框并点击「使用此令牌完成授权」。</p>
+    <div class="token-box">
+      <textarea id="token" placeholder="粘贴 OpenList 页面给出的 Refresh Token（eyJ 开头的一长串）"></textarea>
+      <button class="primary" id="apply" type="button">使用此令牌完成授权</button>
+    </div>
+    <p class="hint">令牌只在你的 FluxDrive 内保存，用于通过 OpenList 在线 API 换取阿里云盘开放接口的访问令牌；不会保存账号密码。若上方页面打不开，可
+      <a id="external" href="https://api.oplist.org/" target="_blank" rel="noopener">在新窗口打开授权页</a>。</p>
   </main>
 
   <script>
@@ -84,7 +100,8 @@
       var frame = document.getElementById('login-frame');
       var statusEl = document.getElementById('status');
       var reload = document.getElementById('reload');
-      var official = 'https://passport.aliyundrive.com/mini_login.htm?lang=zh_cn&appName=aliyun_drive&appEntrance=web&styleType=vertical&bizParams=&notLoadSsoView=false&notKeepLogin=false&isMobile=false';
+      var tokenInput = document.getElementById('token');
+      var apply = document.getElementById('apply');
       var completed = false;
 
       function setStatus(text, kind) {
@@ -92,95 +109,14 @@
         statusEl.className = 'status' + (kind ? ' ' + kind : '');
       }
 
-      function loadOfficial() {
-        frame.src = official + '&rnd=' + Date.now();
-      }
-
-      function parseMessage(raw) {
-        if (raw && typeof raw === 'object') return raw;
-        if (typeof raw !== 'string') return null;
-        var text = raw;
-        try { text = decodeURIComponent(text); } catch (_) {}
-        try { return JSON.parse(text); } catch (_) { return null; }
-      }
-
-      function pick(obj, keys) {
-        for (var i = 0; i < keys.length; i++) {
-          var value = obj && obj[keys[i]];
-          if (typeof value === 'string' && value) return value;
-          if (typeof value === 'number') return value;
-        }
-        return '';
-      }
-
-      function decodeBase64Utf8(raw) {
-        if (!raw || typeof raw !== 'string') return '';
-        var text = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
-        while (text.length % 4) text += '=';
-        try {
-          var binary = atob(text);
-          var bytes = new Uint8Array(binary.length);
-          for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          return new TextDecoder('utf-8').decode(bytes);
-        } catch (_) {
-          return '';
-        }
-      }
-
-      function expandPayload(payload) {
-        if (!payload || typeof payload !== 'object') return {};
-        var out = {};
-        Object.keys(payload).forEach(function (key) { out[key] = payload[key]; });
-        if (out.data && typeof out.data === 'object') {
-          Object.keys(out.data).forEach(function (key) {
-            if (out[key] === undefined) out[key] = out.data[key];
-          });
-        }
-        if (out.pds_login_result && typeof out.pds_login_result === 'object') {
-          Object.keys(out.pds_login_result).forEach(function (key) {
-            if (out[key] === undefined) out[key] = out.pds_login_result[key];
-          });
-        }
-        var encoded = pick(out, ['bizExt', 'biz_ext']);
-        if (encoded && !pick(out, ['refreshToken', 'refresh_token'])) {
-          var decoded = decodeBase64Utf8(encoded);
-          if (decoded) {
-            try {
-              var nested = JSON.parse(decoded);
-              if (nested && typeof nested === 'object') {
-                if (nested.pds_login_result && typeof nested.pds_login_result === 'object') {
-                  nested = nested.pds_login_result;
-                }
-                Object.keys(nested).forEach(function (key) {
-                  if (out[key] === undefined) out[key] = nested[key];
-                });
-              }
-            } catch (_) {}
-          }
-        }
-        return out;
-      }
-
-      function normalize(payload) {
-        payload = expandPayload(payload);
-        return {
-          access_token: pick(payload, ['accessToken', 'access_token']),
-          refresh_token: pick(payload, ['refreshToken', 'refresh_token']),
-          expires_in: pick(payload, ['expiresIn', 'expires_in']) || 7200,
-          user_id: pick(payload, ['userId', 'user_id']),
-          nick_name: pick(payload, ['nickName', 'nick_name']),
-          default_drive_id: pick(payload, ['defaultDriveId', 'default_drive_id'])
-        };
+      function loadAuthPage() {
+        frame.src = 'https://api.oplist.org/?rnd=' + Date.now();
       }
 
       function notifyError(message) {
         try {
           if (window.parent && window.parent !== window) {
-            window.parent.postMessage({
-              action: 'fluxdrive-auth-error',
-              state: state,
-              message: message
-            }, location.origin);
+            window.parent.postMessage({ action: 'fluxdrive-auth-error', state: state, message: message }, location.origin);
           }
         } catch (_) {}
       }
@@ -188,7 +124,7 @@
       async function complete(token) {
         if (completed) return;
         if (!token.refresh_token) {
-          setStatus('登录结果缺少刷新令牌，请重新登录。', 'err');
+          setStatus('请先粘贴 Refresh Token。', 'err');
           return;
         }
         if (!state) {
@@ -204,14 +140,7 @@
         setStatus('已获取登录凭证，正在写回 FluxDrive…');
         var message = { action: 'fluxdrive-auth-token', state: state, token: token };
         try {
-          // 登录页有时会在 postMessage 后立刻跳转；先把令牌交给管理页，
-          // 即使当前 iframe 被导航或 fetch 被中断也能继续完成回写。
-          if (window.opener && window.opener !== window) {
-            window.opener.postMessage(message, location.origin);
-          }
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage(message, location.origin);
-          }
+          window.parent.postMessage(message, location.origin);
         } catch (_) {}
         try {
           var resp = await fetch('/api/storages/oauth/complete', {
@@ -226,50 +155,37 @@
           if (!resp.ok) {
             throw new Error((body && body.error && body.error.message) || ('HTTP ' + resp.status));
           }
-          setStatus(embedded ? '授权成功，正在返回 FluxDrive…' : '授权成功，窗口即将关闭。', 'ok');
-          if (!embedded && window.opener) {
-            setTimeout(function () { window.close(); }, 1000);
-          }
+          setStatus('授权成功，正在返回 FluxDrive…', 'ok');
         } catch (err) {
           completed = false;
           setStatus('写回失败：' + (err && err.message ? err.message : err), 'err');
         }
       }
 
-      window.addEventListener('message', function (event) {
-        if (!/^https:\/\/(passport|www|auth)\.aliyundrive\.com$/.test(event.origin)) return;
-        var payload = parseMessage(event.data);
-        if (!payload) return;
-        if (payload.action === 'resizeIframe') {
-          var height = Number(payload.height) || 380;
-          frame.style.height = Math.max(340, Math.min(height + 24, 900)) + 'px';
+      apply.addEventListener('click', function () {
+        var value = tokenInput.value.trim();
+        if (!value) {
+          setStatus('请先粘贴 Refresh Token。', 'err');
+          tokenInput.focus();
           return;
         }
-        if (payload.action === 'loginResult') {
-          var token = normalize(payload);
-          if (token.refresh_token) {
-            complete(token);
-          } else {
-            var reason = '官方登录页已返回结果，但没有可用的 refreshToken。请重新登录；若仍失败，请改用扫码授权。';
-            setStatus(reason, 'err');
-            notifyError(reason);
-          }
-          return;
-        }
-        if (payload.action === 'fluxdrive-auth-error') return;
-        if (payload.titleMsg) {
-          setStatus(payload.titleMsg, 'err');
-          notifyError(payload.titleMsg);
-        }
+        var token = { refresh_token: value };
+        complete(token);
+      });
+
+      tokenInput.addEventListener('paste', function () {
+        setTimeout(function () {
+          if (tokenInput.value.trim()) setStatus('已粘贴令牌，点击右侧按钮完成授权。');
+        }, 0);
       });
 
       reload.addEventListener('click', function () {
         completed = false;
-        setStatus('等待在官方页面完成登录…');
-        loadOfficial();
+        setStatus('等待授权…');
+        loadAuthPage();
       });
 
-      loadOfficial();
+      loadAuthPage();
     })();
   </script>
 </body>

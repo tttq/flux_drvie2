@@ -1,5 +1,5 @@
 appname               = fluxdrive
-version               = 0.1.9
+version               = 0.1.10
 display_name          = FluxDrive
 desc                  = 多云盘聚合文件系统：WebDAV、管理后台与跨云复制。
 platform              = x86
@@ -13,4 +13,4 @@ service_port          = 19798
 checkport             = true
 ctl_stop              = true
 disable_authorization_path = true
-changelog             = 0.1.9：fnOS 改为 root 运行以直接挂载 FUSE（不依赖 fusermount3）；兼容 PATH 缺失的 fusermount；修复 allow_other 强制 AutoUnmount 导致 root 挂载失败；阿里云盘 403 access by oauth 给出明确指引；登录页默认密码提示更正。
+changelog             = 0.1.10：阿里云盘授权改为内嵌 OpenList 授权页（官方网页登录令牌无开放接口权限，必然 403）；授权后粘贴 Refresh Token 即完成接入；修复仅提示 403 却无法授权的问题。

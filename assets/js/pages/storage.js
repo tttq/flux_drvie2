@@ -352,11 +352,11 @@
         authBox.appendChild(h('div', { class: 'flex' },
           authButton,
           h('span', { class: 'topcoat-hint', text: currentProvider === 'aliyundrive_open'
-            ? '点击后在应用内官方登录页使用扫码、短信验证码或账号密码登录，凭证会自动写回。无需登记开放平台应用。'
+            ? '点击后在应用内打开 OpenList 授权页，选择「阿里云盘 - 验证登录」完成授权，再把页面给出的 Refresh Token 粘贴回来。'
             : '扫码，或在下方百度官方页面用账号密码/短信验证码登录；凭证会自动写回。无需登记开放平台应用。' })
         ));
         if (currentProvider === 'aliyundrive_open') {
-          authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '登录在阿里云盘官方页面完成（扫码/短信/账号密码均可）；令牌刷新由 OpenList 社区在线 API 协助，可用 FLUXDRIVE_ALIYUN_TOKEN_PROXY 替换为自建服务。' }));
+          authBox.appendChild(h('div', { class: 'topcoat-hint mt-8', text: '阿里网页登录令牌没有开放接口权限，必须使用 OpenList 授权页签发的令牌；令牌刷新由 OpenList 在线 API 协助，可用 FLUXDRIVE_ALIYUN_TOKEN_PROXY 替换为自建服务。' }));
         }
       }
     }
@@ -687,22 +687,6 @@
         body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
           h('a', { href: start.web_url, target: '_blank', rel: 'noopener', text: '打开官方授权页面' })
         ));
-      }
-      if (start.flow === 'web_login' && currentProvider === 'aliyundrive_open') {
-        body.appendChild(h('div', { class: 'mt-12', style: 'text-align:center' },
-          h('button', {
-            class: 'topcoat-button',
-            type: 'button',
-            text: '官方页面没有反应？改用应用内扫码',
-            onclick: function () {
-              stop();
-              dialog.close();
-              startWebAuth('qrcode');
-            }
-          })
-        ));
-        body.appendChild(h('div', { class: 'small muted mt-8', style: 'text-align:center',
-          text: '官方登录页受浏览器跨域限制时可能无法回传凭证；备用扫码使用阿里云官方二维码接口，仍在同一个应用弹窗内完成。' }));
       }
       body.appendChild(status);
 
