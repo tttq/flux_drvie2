@@ -953,6 +953,19 @@ fn map_api_error(status: u16, body: &str) -> StorageError {
     if code.contains("AccessToken") || status == 401 {
         return StorageError::Auth(format!("{code}: {message}"));
     }
+    // 阿里云盘最常见的“网页登录后仍用不了”：登录态拿到的是网页令牌，
+    // 没有经过开放平台 OAuth 授权，调用 openapi.alipan.com 会被拒绝。
+    if status == 403
+        && (message.contains("access by oauth")
+            || message.contains("not authorized to operate on the specified APIs"))
+    {
+        return StorageError::Auth(
+            "阿里云盘拒绝访问：当前登录令牌没有开放平台 OAuth 授权（Forbidden / access by oauth）。\
+             请在阿里云盘开放平台注册应用并填写 client_id、client_secret 后授权，\
+             或改用 OpenList 把阿里云盘挂成 WebDAV 再接入 FluxDrive"
+                .into(),
+        );
+    }
     if code.contains("NotFound") || status == 404 {
         return StorageError::NotFound(message);
     }

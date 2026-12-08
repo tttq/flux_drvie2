@@ -65,7 +65,24 @@ ensure_fuse_conf() {
     fi
 }
 
-is_running() {    if [ ! -f "${PID_FILE}" ]; then
+# 记录 FUSE 运行条件，便于排查“运行环境不可用”。应用以 root 运行时可以直接
+# mount(2)，不需要 setuid 的 fusermount；缺 helper 只在非 root 时才致命。
+log_fuse_state() {
+    if [ ! -e /dev/fuse ]; then
+        log_msg "警告：/dev/fuse 不存在，FUSE 挂载不可用（可尝试 modprobe fuse）"
+        return 0
+    fi
+    local helper
+    helper=$(command -v fusermount3 2>/dev/null || command -v fusermount 2>/dev/null || true)
+    if [ -z "${helper}" ] && [ "$(id -u)" != "0" ]; then
+        log_msg "警告：未找到 fusermount3/fusermount，且当前不是 root，FUSE 不可用"
+        return 0
+    fi
+    log_msg "FUSE 条件就绪：/dev/fuse 存在，运行用户 $(id -u)，helper=${helper:-无（root 直接挂载）}"
+}
+
+is_running() {
+    if [ ! -f "${PID_FILE}" ]; then
         return 1
     fi
     local pid
@@ -92,6 +109,7 @@ start_process() {
     fi
     chmod +x "${BIN}" 2>/dev/null || true
     ensure_fuse_conf
+    log_fuse_state
     log_msg "starting FluxDrive with ${CONFIG}"
     nohup "${BIN}" --config "${CONFIG}" >> "${LOG_FILE}" 2>&1 &
     echo $! > "${PID_FILE}"

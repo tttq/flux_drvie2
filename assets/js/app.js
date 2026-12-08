@@ -80,7 +80,10 @@
           ui.toast('欢迎回来，' + data.username, 'success');
         })
         .catch(function (err) {
-          error.textContent = err.message || '登录失败';
+          const message = err && err.message ? err.message : '登录失败';
+          // 后端对凭证错误统一返回 401，文案是“尚未登录或登录已过期”；
+          // 登录表单里要明确告诉用户是账号或密码不对，避免误以为系统掉登录。
+          error.textContent = /尚未登录|登录已过期/.test(message) ? '账号或密码不正确' : message;
           password.focus();
           password.select();
         })
@@ -94,7 +97,7 @@
       h('h1', { text: 'FluxDrive' }),
       h('p', { text: '将阿里云盘、115、百度网盘、天翼云盘、WebDAV 与本地目录聚合为一个文件系统。' }),
       form,
-      h('div', { class: 'topcoat-hint mt-12', text: '首次登录默认账号 admin，密码 admin；登录后请尽快修改 config.toml 中的 admin.password。' })
+      h('div', { class: 'topcoat-hint mt-12', text: '账号密码来自初始化向导，保存在 config.toml 的 [admin] 段；若提示尚未登录，请先确认账号密码是否正确。' })
     );
     app.appendChild(h('div', { class: 'login-screen' }, card));
     setTimeout(function () { username.focus(); }, 60);

@@ -896,6 +896,7 @@ async fn concurrent_read(
 - 秒传：SHA1 哈希校验，与 115 网盘算法兼容，支持跨盘秒传
 - 适配要点：实现请求限流与退避重试，规避接口频率限制；网页登录得到的 refresh_token 通过 OpenList 社区“在线 API”换成开放平台 access_token（默认 `https://api.oplist.org/alicloud/renewapi`，可用 `FLUXDRIVE_ALIYUN_TOKEN_PROXY` 指向可信公益节点或自建中转）
 - 隐私说明：扫码、短信验证码和账号密码都在阿里云盘官方登录页输入，FluxDrive 不接触账号密码；由于不要求用户登记开放平台应用，令牌刷新会经上述 OpenList 中转服务，仅发送 refresh_token，不发送账号密码。若不愿依赖第三方，可自建同协议中转并替换 `FLUXDRIVE_ALIYUN_TOKEN_PROXY`
+- 重要限制：阿里云盘会对“没有经过开放平台 OAuth 授权”的令牌返回 `403 Forbidden`（`User not authorized to operate on the specified APIs you need access by oauth`）。中转服务不可用、或对方拒绝为你的令牌换取开放平台令牌时，网页登录虽然成功，后续仍然不能读写文件。遇到这条错误请按 8.6 的指引改用开放平台应用凭证或 OpenList + WebDAV 方案。
 - 浏览器限制：父页面无法读取跨域 iframe（`passport.aliyundrive.com`）的 Cookie、localStorage 或 DOM，**也无法向其中注入脚本**（访问 `iframe.contentWindow.document` 会直接抛 `SecurityError`），这是浏览器同源策略，不是配置问题。FluxDrive 通过官方页 `postMessage` 的 `loginResult`（含 `bizExt`）解析凭证；如果某些浏览器/风控场景下官方页不返回该消息，可改用弹框内的“应用内扫码”，或“从飞牛导入”已挂载目录，或使用带 WebView 的桌面壳。
 
 ### 8.2 115 网盘
@@ -937,6 +938,9 @@ async fn concurrent_read(
 - **保存后掉登录**：登录会话会写入 SQLite `sessions` 表，服务升级、重启或崩溃恢复后仍然有效；只有超过 `admin.session_ttl_hours` 或主动退出才会失效。
 - **升级后页面行为异常**：`index.html` 的 JS/CSS 带版本参数，静态资源改为 `no-cache`，避免浏览器继续运行旧版前端。
 - **挂载点为空**：先看“挂载管理”页的 FUSE 状态。显示“运行环境不可用”时，按提示确认 `/dev/fuse`、`fusermount3` 和应用权限；需要立即访问文件可开启 WebDAV，在资源管理器映射 `http://NAS_IP:19798/dav`。
+- **fnOS 提示“未找到 fusermount3/fusermount，非 root 进程无法挂载 FUSE”**：fnOS 默认没有安装 setuid 的 fusermount，普通应用用户没有 `CAP_SYS_ADMIN`，因此无法执行挂载。0.1.9 起 fnOS 包改为 `run-as: root`，直接调用 `mount(2)`，不再需要 helper；升级 `.fpk` 后在应用中心重启即可。若仍使用旧包，可 SSH 执行 `sudo apt install -y fuse3`，或把 `config/privilege` 改为 `run-as: root` 后重装。
+- **阿里云盘授权成功但提示 `Forbidden / User not authorized to operate on the specified APIs you need access by oauth`**：这是阿里云盘的权限校验，不是 FluxDrive 登录问题。网页登录拿到的令牌只能在网页接口使用，调用开放平台 API 必须经过开放平台 OAuth 授权。0.1.9 起会把这条错误翻译成中文指引。可选做法：在阿里云盘开放平台注册应用并填写 `client_id`/`client_secret` 后重新授权；或者用 OpenList/alist 把阿里云盘暴露为 WebDAV，再用 FluxDrive 的 WebDAV 云盘接入。
+- **能打开管理后台，但另一个地址提示“拒绝连接”**：说明该地址上没有服务在监听。检查是否用了 HTTPS 端口、端口是否被改动、fnOS 应用是否已停止；应用日志在 `$TRIM_PKGVAR/fluxdrive.log`（fnOS 应用数据目录下的 `var/fluxdrive.log`）。
 - **能看到云盘目录，但里面没有文件**：v0.1.8 之前，启用加密的挂载点会把云端已有的明文文件全部隐藏，于是“选择云盘文件夹”能看到、本地挂载点却是空的。0.1.8 已兼容：历史明文文件会正常显示、读取，并支持在同一目录内重命名；通过挂载点新建的文件仍按加密写入。若仍为空，再看挂载页的 `warning`（单用户模式只对服务运行用户可见）和云盘“根目录”是否指向了空子目录。
 
 ### 8.7 扩展规范

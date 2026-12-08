@@ -1,6 +1,6 @@
 [package]
 name = "flux_drive2"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 rust-version = "1.82"
 description = "Multi-cloud virtual filesystem with FUSE, WebDAV and a Topcoat management console"

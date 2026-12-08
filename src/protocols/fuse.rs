@@ -46,10 +46,10 @@ pub fn unavailable_reason() -> Option<String> {
             return Some("系统没有 /dev/fuse，当前环境无法进行 FUSE 挂载".into());
         }
         let is_root = unsafe { libc::geteuid() } == 0;
-        let has_helper = has_fusermount();
+        let has_helper = fusermount_bin().is_some();
         if !is_root && !has_helper {
             return Some(
-                "未找到 fusermount3/fusermount，非 root 进程无法挂载 FUSE；请安装 fuse3 或使用 WebDAV"
+                "未找到 fusermount3/fusermount，非 root 进程无法挂载 FUSE。请在系统里安装 fuse3（Debian/fnOS：apt install -y fuse3），或让 FluxDrive 以 root 身份运行；也可以先用 WebDAV 访问云盘文件"
                     .into(),
             );
         }
@@ -73,16 +73,24 @@ pub fn unavailable_reason() -> Option<String> {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "fuse"))]
-fn has_fusermount() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| {
-        ["fusermount3", "fusermount"]
-            .iter()
-            .any(|name| dir.join(name).is_file())
-    })
+#[cfg(all(unix, feature = "fuse"))]
+fn fusermount_bin() -> Option<PathBuf> {
+    // 先按 PATH 找；fnOS 等系统的应用进程 PATH 可能被裁得很短，
+    // 所以再扫一遍常见安装目录，避免“装了 fuse3 仍报找不到”。
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in ["fusermount3", "fusermount"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    for dir in ["/usr/bin", "/bin", "/usr/local/bin", "/sbin", "/usr/sbin"] {
+        for name in ["fusermount3", "fusermount"] {
+            candidates.push(PathBuf::from(dir).join(name));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 /// 持有后台 FUSE 会话。只要这个值被保存在 `ServerState` 中，挂载就会保持；
@@ -640,8 +648,11 @@ mod unix {
                     MountOption::DefaultPermissions,
                 ];
                 if allow_other {
-                    // fuser 的 AutoUnmount 依赖 allow_other/allow_root，单独启用会挂载失败。
-                    mounts.push(MountOption::AutoUnmount);
+                    // AutoUnmount 只有 fusermount 支持；没有 helper 时加上它会强制走
+                    // fusermount 路径，导致 root 直接 mount 也失败。
+                    if super::fusermount_bin().is_some() {
+                        mounts.push(MountOption::AutoUnmount);
+                    }
                     mounts.push(MountOption::AllowOther);
                 }
                 if options.read_only {

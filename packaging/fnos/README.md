@@ -12,10 +12,9 @@
 
 ## 首次使用
 
-安装脚本会从 `app/server/config.template.toml` 生成配置，默认账号为
-`admin` / `admin`，并把配置/数据目录的属主交给 `run-as=package` 的应用用户。
-请通过 SSH 或文件管理修改 `$TRIM_PKGETC/config.toml` 中的 `admin.password`，
-然后在应用中心重启 FluxDrive。
+安装脚本会从 `app/server/config.template.toml` 生成配置；首次打开应用会进入初始化向导，
+由向导设置管理员账号密码（至少 6 位，不能是 `admin`）并写回 `$TRIM_PKGETC/config.toml`。
+之后若要改密码，直接编辑该文件的 `[admin]` 段，再在应用中心重启 FluxDrive。
 
 启动命令必须显式指定配置：
 
@@ -30,13 +29,10 @@ flux_drive2 --config "$TRIM_PKGETC/config.toml"
 
 ## FUSE 挂载
 
-- fnOS 文件管理器通过其它用户访问挂载目录，FUSE 必须启用 `allow_other`。启动脚本会在以 root 执行时幂等检查 `/etc/fuse.conf`，缺少 `user_allow_other` 时自动追加；升级后重启应用即可生效。
-- 如果安装/启动脚本不是以 root 执行，无法修改 `/etc/fuse.conf`，应用会退回单用户挂载；管理后台“挂载管理”页会显示“已挂载（仅服务用户）”警告，此时仅 FluxDrive 运行用户能看到内容。可手动执行：
-  ```bash
-  echo user_allow_other | sudo tee -a /etc/fuse.conf
-  ```
-  然后重新挂载。
-- 运行环境仍需要 `/dev/fuse` 和 `fusermount3`/`fusermount`；缺少时挂载页会显示具体原因，不影响 WebDAV。
+- 应用包声明 `run-as: root`。fnOS 默认不安装 `fusermount3`，普通用户进程没有 `CAP_SYS_ADMIN`，无法执行 `mount(2)`；以 root 运行时可以直接挂载 FUSE，不需要 setuid helper。
+- 文件管理器用其它用户访问挂载目录，FUSE 仍需 `allow_other`。启动脚本以 root 执行时会幂等检查 `/etc/fuse.conf`，缺少 `user_allow_other` 时自动追加；升级后重启应用即可生效。
+- 运行环境仍需要 `/dev/fuse`；缺少时启动脚本会尝试 `modprobe fuse`，仍失败则在挂载页显示具体原因，不影响 WebDAV。
+- 如果你更希望应用以普通用户运行，请在 `config/privilege` 改回 `run-as: package`，并在系统里安装 fuse3（`apt install -y fuse3`），否则挂载会报“未找到 fusermount3/fusermount”。
 
 ## 本地打包
 
